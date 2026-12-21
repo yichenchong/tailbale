@@ -71,7 +71,7 @@ See [DEPLOY.md](DEPLOY.md) for detailed deployment instructions, environment var
 | Layer | Technology |
 |---|---|
 | Backend | Python 3.14, FastAPI, SQLAlchemy 2.0, SQLite |
-| Frontend | React 18, TypeScript, Vite 8, Tailwind CSS 4 |
+| Frontend | React 19, TypeScript, Vite 8, Tailwind CSS 4 |
 | Edge proxy | Caddy (per-service, with file-based TLS) |
 | Networking | Tailscale (per-service identity) |
 | Certificates | Let's Encrypt via `lego` CLI (DNS-01 / Cloudflare) |
@@ -96,6 +96,8 @@ cd frontend
 npm install
 npm run dev
 ```
+
+The production build uses TypeScript 7 via the `@typescript/compiler7` alias. ESLint uses the TypeScript 6 compiler API via the `typescript` alias. Keep these separate until typescript-eslint supports the TypeScript 7 version in use.
 
 ### Tests
 
