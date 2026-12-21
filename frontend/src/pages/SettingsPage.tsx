@@ -8,9 +8,10 @@ import { TailscaleTab } from "./settings/TailscaleTab"
 import { DockerTab } from "./settings/DockerTab"
 import { PathsTab } from "./settings/PathsTab"
 import { AccountTab } from "./settings/AccountTab"
+import { UpdatesTab } from "./settings/UpdatesTab"
 import { DeveloperTab } from "./settings/DeveloperTab"
 
-const ALL_TABS = ["General", "Cloudflare", "Tailscale", "Docker", "Paths", "Account", "Developer"] as const
+const ALL_TABS = ["General", "Cloudflare", "Tailscale", "Docker", "Paths", "Updates", "Account", "Developer"] as const
 type Tab = (typeof ALL_TABS)[number]
 
 const TABPANEL_ID = "settings-tabpanel"
@@ -91,7 +92,7 @@ export default function SettingsPage() {
       <h1 className="text-2xl font-bold">Settings</h1>
       <p className="mt-1 text-sm text-zinc-500">Configure tailBale orchestrator.</p>
 
-      <div className="mt-6 flex gap-1 border-b border-zinc-200" role="tablist" aria-label="Settings sections">
+      <div className="mt-6 flex gap-1 overflow-x-auto border-b border-zinc-200" role="tablist" aria-label="Settings sections">
         {tabs.map((t) => (
           <button
             key={t}
@@ -156,6 +157,9 @@ export default function SettingsPage() {
         )}
         {tab === "Paths" && (
           <PathsTab settings={settings.paths} onSave={(b) => save("paths", b)} saving={savingSection === "paths"} />
+        )}
+        {tab === "Updates" && (
+          <UpdatesTab />
         )}
         {tab === "Account" && (
           <AccountTab />

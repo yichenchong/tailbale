@@ -220,6 +220,62 @@ bash ./deploy.sh
 
 Your data in `/data` is preserved across rebuilds.
 
+## In-app updates (Linux Compose)
+
+In-app updates are opt-in. They use the official public `ghcr.io/yichenchong/tailbale`
+image on Linux amd64 or arm64, Docker Compose v2.24.4 or newer, Python 3.10+
+and systemd on the Docker host. A stable GitHub release must contain
+`tailbale-update.json`. Source-built, development and standalone `docker run`
+installs continue to use their existing upgrade procedures.
+
+Use a trusted checkout in `/opt/tailbale`, writable only by trusted host
+administrators. Create a host `.env` there with your existing production
+settings, including the **same absolute** `HOST_DATA_DIR` and any `HOST_PORT`,
+`BIND_ADDR`, `PORT` or `DOCKER_SOCKET_PATH` overrides. Use the same Compose project
+name as your running install (set `COMPOSE_PROJECT_NAME` in `.env` if customized).
+If migrating from `deploy.sh` or `docker run`, stop and remove only the old
+orchestrator container first. Do not remove its data, Docker networks, or edge
+containers. Back up your deployment before this one-time switch; initialization
+pins the latest published release, which may be newer than your running version.
+
+```bash
+cd /opt/tailbale
+sudo python3 update-tailbale.py --project-dir /opt/tailbale --init
+sudo docker compose --env-file .env --env-file .tailbale-image.env \
+  -f docker-compose.prod.yml -f docker-compose.update.yml up -d --no-deps tailbale
+sudo install -m 0644 deploy/tailbale-update.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now tailbale-update.timer
+```
+
+For a checkout elsewhere, adjust `WorkingDirectory` and `ExecStart` in the
+installed service. The helper is installed on the host and is not upgraded by
+the in-app flow; refresh it and the unit files from a trusted checkout when
+upgrading updater tooling.
+
+In Tailbale, open **Settings → Updates**, check for a release, review the
+release notes and confirm the update. The helper pulls the exact published
+digest and takes a SQLite backup under `HOST_DATA_DIR/updates` before replacing
+only the orchestrator. Expect the admin UI to disconnect briefly. The job result
+persists across restarts. On failure, see
+`sudo journalctl -u tailbale-update.service`. Backups contain application data;
+keep the directory private and prune old backups according to your retention needs.
+
+Automatic rollback is limited to releases explicitly marked compatible with the
+previous running image's schema and within the same major version. The updater
+does not overwrite the live database with a backup. If automatic recovery is
+unavailable, stop the orchestrator before restoring a database and consult the
+release notes; the saved job records the prior digest and backup location.
+Keep independent backups for disaster recovery.
+
+For maintainers: the version workflow publishes the image and creates the
+GitHub release only after the registry push. Make the GHCR package public for
+anonymous host pulls. To retry an existing tag's publication, run
+**Publish Tailbale image** with the corresponding version. Set repository
+variable `TAILBALE_ROLLBACK_SAFE_VERSION` to that exact target version *before*
+publication only if rolling back from it to every supported earlier
+same-major version is safe with the updated database. Otherwise leave it unset.
+
 ## Pushing Images to a Registry
 
 When you're ready to push images (e.g. to GitHub Container Registry):

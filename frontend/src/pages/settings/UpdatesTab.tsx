@@ -1,0 +1,144 @@
+import { useCallback, useEffect, useRef, useState } from "react"
+import { Loader2 } from "lucide-react"
+import { api, type UpdatePhase } from "@/lib/api"
+import { useLatestRequest } from "@/lib/useLatestRequest"
+import { useResource } from "@/lib/useResource"
+import { errorMessage } from "@/lib/utils"
+
+const phaseLabels: Record<UpdatePhase, string> = {
+  queued: "Queued",
+  pulling: "Downloading image",
+  backing_up: "Backing up database",
+  switching: "Restarting tailBale",
+  rolling_back: "Rolling back",
+  succeeded: "Update succeeded",
+  rolled_back: "Update rolled back",
+  failed: "Update failed",
+}
+
+export function UpdatesTab() {
+  const [queueing, setQueueing] = useState(false)
+  const [actionError, setActionError] = useState("")
+  const queueRequest = useLatestRequest()
+  const queueInFlight = useRef(false)
+  const statusFetcher = useCallback(() => api.updates.status(), [])
+  const { data: status, loading, error, refresh, setData } = useResource(statusFetcher)
+  const phase = status?.job?.phase
+  const active = !!phase && phase !== "succeeded" && phase !== "rolled_back" && phase !== "failed"
+  const pollMs = active || error ? 2000 : status?.enabled ? 15000 : undefined
+
+  // Keep the last known job visible while the main container is unavailable.
+  // Pausing during POST lets its authoritative response invalidate older GETs.
+  useEffect(() => {
+    if (!pollMs || queueing) return
+    const timer = setInterval(() => { void refresh({ background: true }) }, pollMs)
+    return () => clearInterval(timer)
+  }, [pollMs, queueing, refresh])
+
+  const releaseFetcher = useCallback(async () => ({
+    currentVersion: status?.current_version,
+    release: await api.updates.release(),
+  }), [status?.current_version])
+  const {
+    data: checked,
+    loading: checking,
+    error: checkError,
+    refresh: checkRelease,
+  } = useResource(releaseFetcher, { immediate: false })
+  const currentCheck = checked?.currentVersion === status?.current_version ? checked : null
+  const release = currentCheck?.release
+  const canUpdate = !!status?.enabled && status.helper_online && !active && !queueing && !error
+
+  const install = async () => {
+    if (!status || !canUpdate || !release || queueInFlight.current) return
+    if (!window.confirm(`Update tailBale to ${release.version}? tailBale will restart and this page will temporarily lose connection. Existing edge services keep running. A database backup is taken first; automatic rollback is attempted only when compatible. Continue?`)) return
+    queueInFlight.current = true
+    const token = queueRequest.next()
+    setQueueing(true)
+    setActionError("")
+    setData(status)
+    try {
+      const job = await api.updates.queue(release.version)
+      if (!queueRequest.isCurrent(token)) return
+      setData({ ...status, job })
+    } catch (e) {
+      if (!queueRequest.isCurrent(token)) return
+      setActionError(errorMessage(e, "Could not confirm the update request. Check the update status before retrying."))
+      // A lost response does not imply the helper rejected the request.
+      void refresh({ background: true })
+    } finally {
+      queueInFlight.current = false
+      if (queueRequest.isCurrent(token)) setQueueing(false)
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <h2 className="text-base font-semibold text-zinc-900">tailBale updates</h2>
+        <p className="mt-1 text-sm text-zinc-500">Current version: <span className="font-medium text-zinc-800">{status?.current_version ?? "Unknown"}</span></p>
+      </div>
+
+      {loading && !status && <p role="status" className="text-sm text-zinc-500">Loading update status...</p>}
+
+      {status && !status.enabled && (
+        <div className="rounded-md border border-zinc-200 p-4 text-sm text-zinc-600">
+          <p>In-app updates are not enabled. They are opt-in for Linux Docker Compose installations.</p>
+          <p className="mt-2">On the Docker host, configure <code>docker-compose.update.yml</code> and the <code>tailbale-update.timer</code> host helper. Enabling updates grants the helper permission to replace the tailBale container.</p>
+          <a className="mt-2 inline-block font-medium text-blue-700 underline" href="https://github.com/yichenchong/tailbale/blob/main/DEPLOY.md#in-app-updates-linux-compose" target="_blank" rel="noreferrer">Host setup instructions</a>
+        </div>
+      )}
+
+      {status?.enabled && !status.helper_online && (
+        <p className="rounded-md bg-amber-50 px-4 py-3 text-sm text-amber-900">The host update helper is offline. Check tailbale-update.timer on the Docker host before starting an update.</p>
+      )}
+
+      <div className="rounded-md border border-zinc-200 p-4">
+        <button
+          type="button"
+          onClick={() => { void checkRelease() }}
+          disabled={!status || checking || active || queueing || !!error}
+          aria-busy={checking}
+          className="inline-flex items-center gap-2 rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+        >
+          {checking && <Loader2 className="h-4 w-4 animate-spin" />}
+          {checking ? "Checking..." : "Check for updates"}
+        </button>
+        {!checking && currentCheck && !release && <p role="status" className="mt-3 text-sm text-zinc-600">You’re up to date. No newer release is available.</p>}
+        {!checking && release && (
+          <div className="mt-3 space-y-3 text-sm">
+            <p>Version {release.version} is available. <a className="text-blue-700 underline" href={release.url} target="_blank" rel="noreferrer">Release notes</a></p>
+            <p className="text-zinc-500">Updating restarts tailBale. This page reconnects automatically; existing edge services keep running.</p>
+            <button
+              type="button"
+              onClick={() => { void install() }}
+              disabled={!canUpdate}
+              aria-busy={queueing}
+              className="rounded-md bg-zinc-900 px-4 py-2 font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
+            >
+              {queueing ? "Queueing update..." : `Update to ${release.version}`}
+            </button>
+          </div>
+        )}
+        {checkError && <p role="alert" className="mt-3 text-sm text-red-800">{checkError}</p>}
+      </div>
+
+      {status?.job && (
+        <div role="status" aria-live="polite" className="rounded-md border border-zinc-200 p-4 text-sm">
+          <h3 className="font-semibold text-zinc-800">{phaseLabels[status.job.phase]} — {status.job.version}</h3>
+          <p className="mt-1 whitespace-pre-wrap text-zinc-600">{status.job.message}</p>
+          {active && <p className="mt-2 text-zinc-500">Progress is saved on the host. You can return to this tab after the restart.</p>}
+        </div>
+      )}
+
+      {error && (
+        <div role="alert" className="rounded-md bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <p>Cannot reach update status: {error}</p>
+          <p className="mt-1">Retrying automatically. During an update, tailBale may be restarting; the last known result is shown above.</p>
+          <button type="button" className="mt-2 font-medium underline" onClick={() => { void refresh({ background: true }) }}>Retry now</button>
+        </div>
+      )}
+      {actionError && <p role="alert" className="text-sm text-red-800">{actionError}</p>}
+    </div>
+  )
+}

@@ -26,6 +26,7 @@ from app.routers.profiles import router as profiles_router
 from app.routers.service_actions import router as service_actions_router
 from app.routers.services import router as services_router
 from app.routers.settings import router as settings_router
+from app.routers.updates import router as updates_router
 from app.services.errors import ServiceError
 from app.version import __version__
 
@@ -107,6 +108,7 @@ app.include_router(events_router)
 app.include_router(dashboard_router)
 app.include_router(profiles_router)
 app.include_router(jobs_router)
+app.include_router(updates_router)
 
 
 @app.get("/api/health")

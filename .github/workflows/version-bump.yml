@@ -10,6 +10,8 @@ permissions:
 jobs:
   bump:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     # Skip if the commit was made by this workflow (prevent infinite loop)
     if: "!contains(github.event.head_commit.message, '[skip-version]')"
     steps:
@@ -43,6 +45,7 @@ jobs:
           fi
 
       - name: Bump version
+        id: version
         run: |
           CURRENT=$(cat VERSION | tr -d '[:space:]')
           IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
@@ -57,6 +60,7 @@ jobs:
           echo "$NEW" > VERSION
           echo "New version: $NEW"
           echo "VERSION=$NEW" >> "$GITHUB_ENV"
+          echo "version=$NEW" >> "$GITHUB_OUTPUT"
 
       - name: Commit and tag
         run: |
@@ -65,4 +69,13 @@ jobs:
           git add VERSION
           git commit -m "chore: bump version to $VERSION [skip-version]"
           git tag "v$VERSION"
-          git push origin main --tags
+          git push --atomic origin HEAD:main "refs/tags/v$VERSION"
+
+  publish:
+    needs: bump
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/publish-release.yml
+    with:
+      version: ${{ needs.bump.outputs.version }}

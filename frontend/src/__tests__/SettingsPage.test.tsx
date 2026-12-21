@@ -36,6 +36,7 @@ describe("SettingsPage", () => {
     expect(screen.getByText("Tailscale")).toBeInTheDocument()
     expect(screen.getByText("Docker")).toBeInTheDocument()
     expect(screen.getByText("Paths")).toBeInTheDocument()
+    expect(screen.getByRole("tab", { name: "Updates" })).toBeInTheDocument()
     expect(screen.queryByText("Developer")).not.toBeInTheDocument()
 
   })

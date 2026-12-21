@@ -8,6 +8,7 @@ import { metaApi } from "./api/meta"
 import { profilesApi } from "./api/profiles"
 import { servicesApi } from "./api/services"
 import { settingsApi } from "./api/settings"
+import { updatesApi } from "./api/updates"
 
 export { UnauthorizedError } from "./api/core"
 
@@ -24,6 +25,7 @@ export type { ContainerPort, DiscoveredContainer, DiscoveryQuery, DiscoveryRespo
 export type { EventItem, EventKindsResponse, EventsQuery, EventsResponse } from "./api/events"
 export type { JobActionResult, JobDetails, JobsQuery, JobsResponse, OrphanJob } from "./api/jobs"
 export type { VersionResponse } from "./api/meta"
+export type { UpdateJob, UpdatePhase, UpdateRelease, UpdateStatus } from "./api/updates"
 export type { AppProfile, ProfileDetectResponse } from "./api/profiles"
 export type {
   EdgeVersionResponse,
@@ -70,6 +72,7 @@ export const api = {
   profiles: profilesApi,
   jobs: jobsApi,
   settings: settingsApi,
+  updates: updatesApi,
   auth: authApi,
   meta: metaApi,
 }

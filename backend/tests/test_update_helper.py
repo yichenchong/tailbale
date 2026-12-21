@@ -1,0 +1,347 @@
+"""Host helper tests: no Docker daemon, network, sleeps, or real deployment."""
+import importlib.util
+import json
+import sqlite3
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("tailbale_update_helper", ROOT / "update-tailbale.py")
+helper = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(helper)
+OLD = "ghcr.io/yichenchong/tailbale@sha256:" + "a" * 64
+NEW = "ghcr.io/yichenchong/tailbale@sha256:" + "b" * 64
+
+
+@pytest.fixture
+def update(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    directory = tmp_path / "data" / "updates"
+    directory.mkdir(parents=True)
+    helper.pin_image(project, OLD)
+    store = {"state": {
+        "id": "1" * 32, "version": "1.2.0", "digest": "sha256:" + "b" * 64,
+        "from_version": "1.1.0", "phase": "queued", "message": "Queued", "updated_at": 0,
+    }}
+    events = []
+
+    def write_state(_directory, state):
+        store["state"] = deepcopy(state)
+        events.append(state["phase"])
+
+    monkeypatch.setattr(helper, "read_state", lambda _directory: deepcopy(store["state"]))
+    monkeypatch.setattr(helper, "write_state", write_state)
+    release = SimpleNamespace(version="1.2.0", digest="sha256:" + "b" * 64, image=NEW, rollback_safe=True)
+    monkeypatch.setattr(helper, "fetch_release", lambda: release)
+
+    def backup(source, destination):
+        assert source == directory.parent / "db" / "tailbale.db"
+        events.append("backup")
+        destination.parent.mkdir(exist_ok=True)
+        destination.write_bytes(b"retained backup")
+
+    monkeypatch.setattr(helper, "backup_database", backup)
+
+    class FakeCompose:
+        image = OLD
+        version = "1.1.0"
+        fail_candidate = False
+        interrupt = False
+        fail_pull = False
+        fail_rollback = False
+
+        def running_image(self):
+            return self.image
+
+        def probe_version(self):
+            return self.version
+
+        def pull(self, image):
+            assert image == NEW
+            events.append("pull")
+            if self.fail_pull:
+                raise RuntimeError("private subprocess stderr must never reach state")
+
+        def recreate(self):
+            image = helper.read_pin(project)
+            events.append(("recreate", image))
+            assert Path(store["state"]["backup_path"]).is_file()
+            assert store["state"]["prior_image"] == OLD
+            self.image = image
+            if self.interrupt:
+                raise KeyboardInterrupt("simulated power loss")
+
+        def wait_healthy(self, image, version):
+            events.append(("healthy", image, version))
+            if (self.fail_candidate and image == NEW) or (self.fail_rollback and image == OLD):
+                raise TimeoutError("unhealthy")
+
+    compose = FakeCompose()
+    return SimpleNamespace(
+        project=project, directory=directory, state=store, events=events,
+        compose=compose, release=release,
+        run=lambda: helper.Updater(project, compose, directory).process(),
+    )
+
+
+def test_online_backup_contains_committed_wal_and_preserves_live_database(tmp_path):
+    source = tmp_path / "tailbale.db"
+    connection = sqlite3.connect(source)
+    try:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA wal_autocheckpoint=0")
+        connection.execute("CREATE TABLE records (value TEXT)")
+        connection.execute("INSERT INTO records VALUES ('committed WAL content')")
+        connection.commit()
+        assert Path(str(source) + "-wal").is_file()
+        destination = tmp_path / "backups" / "copy.db"
+        helper.backup_database(source, destination)
+        with sqlite3.connect(destination) as backup:
+            assert backup.execute("SELECT value FROM records").fetchall() == [("committed WAL content",)]
+            assert backup.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert connection.execute("SELECT value FROM records").fetchone() == ("committed WAL content",)
+        assert destination.stat().st_mode & 0o777 == 0o600
+    finally:
+        connection.close()
+
+
+def test_success_pulls_and_backs_up_before_durable_switch(update):
+    update.run()
+    assert update.events == [
+        "pulling", "pull", "backing_up", "backup", "switching", ("recreate", NEW),
+        ("healthy", NEW, "1.2.0"), "succeeded",
+    ]
+    state = update.state["state"]
+    assert state["prior_image"] == OLD
+    assert state["rollback_allowed"] is True
+    assert Path(state["backup_path"]).read_bytes() == b"retained backup"
+    assert helper.read_pin(update.project) == NEW
+
+
+def test_failed_health_rolls_back_only_image_and_retains_backup(update):
+    update.compose.fail_candidate = True
+    update.run()
+    assert update.state["state"]["phase"] == "rolled_back"
+    assert helper.read_pin(update.project) == OLD
+    assert update.events[-4:] == [
+        "rolling_back", ("recreate", OLD), ("healthy", OLD, "1.1.0"), "rolled_back",
+    ]
+    assert Path(update.state["state"]["backup_path"]).read_bytes() == b"retained backup"
+
+
+@pytest.mark.parametrize("policy,version", [(False, "1.2.0"), (True, "2.0.0")])
+def test_incompatible_release_never_rolls_back_database_or_image(update, policy, version):
+    update.release.rollback_safe = policy
+    update.release.version = version
+    update.state["state"]["version"] = version
+    update.compose.fail_candidate = True
+    update.run()
+    assert update.state["state"]["phase"] == "failed"
+    assert update.state["state"]["rollback_allowed"] is False
+    assert helper.read_pin(update.project) == NEW
+    assert ("recreate", OLD) not in update.events
+    assert Path(update.state["state"]["backup_path"]).is_file()
+
+
+def test_failed_pull_cannot_switch_or_disclose_subprocess_output(update):
+    update.compose.fail_pull = True
+    update.run()
+    assert update.events == ["pulling", "pull", "failed"]
+    assert helper.read_pin(update.project) == OLD
+    assert "private subprocess" not in update.state["state"]["message"]
+
+
+@pytest.mark.parametrize("drift", ["digest", "version", "running_image", "running_version"])
+def test_stale_release_or_running_container_prevents_mutation(update, drift):
+    if drift == "digest":
+        update.release.digest = "sha256:" + "c" * 64
+    elif drift == "version":
+        update.release.version = "1.3.0"
+    elif drift == "running_image":
+        update.compose.image = NEW
+    else:
+        update.compose.version = "1.0.0"
+    update.run()
+    assert update.events == ["failed"]
+    assert helper.read_pin(update.project) == OLD
+
+
+def test_switching_resumes_without_replacing_backup_or_fetching_release(update, monkeypatch):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    assert update.state["state"]["phase"] == "switching"
+    update.compose.interrupt = False
+    update.events.clear()
+    monkeypatch.setattr(helper, "fetch_release", lambda: pytest.fail("recovery must use persisted release policy"))
+    update.run()
+    assert update.events == [("recreate", NEW), ("healthy", NEW, "1.2.0"), "succeeded"]
+    assert Path(update.state["state"]["backup_path"]).read_bytes() == b"retained backup"
+
+
+def test_interrupted_rollback_resumes_previous_image(update):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    update.state["state"]["phase"] = "rolling_back"
+    update.compose.interrupt = False
+    update.events.clear()
+    update.run()
+    assert update.events == ["rolling_back", ("recreate", OLD), ("healthy", OLD, "1.1.0"), "rolled_back"]
+    assert helper.read_pin(update.project) == OLD
+
+
+def test_recovery_refuses_changed_pin_without_recreating_any_container(update):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    other = "ghcr.io/yichenchong/tailbale@sha256:" + "c" * 64
+    helper.pin_image(update.project, other)
+    update.compose.interrupt = False
+    update.events.clear()
+    update.run()
+    assert update.events == ["failed"]
+    assert helper.read_pin(update.project) == other
+
+
+def test_failed_rollback_retains_both_image_and_backup_recovery_details(update):
+    update.compose.fail_candidate = True
+    update.compose.fail_rollback = True
+    update.run()
+    state = update.state["state"]
+    assert state["phase"] == "failed"
+    assert state["prior_image"] == OLD
+    assert state["rollback_allowed"] is True
+    assert Path(state["backup_path"]).is_file()
+
+
+def test_compose_uses_fixed_files_and_only_recreates_tailbale(tmp_path, monkeypatch):
+    compose = helper.Compose(tmp_path)
+    commands = []
+    monkeypatch.setattr(compose, "run", lambda command, timeout: commands.append((command, timeout)) or "")
+    compose.recreate()
+    assert commands == [([
+        "docker", "compose", "--project-directory", str(tmp_path),
+        "--env-file", str(tmp_path / ".env"), "--env-file", str(tmp_path / helper.PIN_NAME),
+        "-f", str(tmp_path / "docker-compose.prod.yml"),
+        "-f", str(tmp_path / "docker-compose.update.yml"),
+        "up", "-d", "--no-deps", "--no-build", "--pull", "never", "tailbale",
+    ], 180)]
+
+
+@pytest.mark.parametrize("mount", [
+    {"type": "volume", "source": "data", "target": "/data"},
+    {"type": "bind", "source": "relative/data", "target": "/data"},
+    {"type": "bind", "source": "/tmp/data", "target": "/other"},
+])
+def test_compose_refuses_non_absolute_data_bind(tmp_path, monkeypatch, mount):
+    helper.pin_image(tmp_path, OLD)
+    compose = helper.Compose(tmp_path)
+    config = {"services": {"tailbale": {"image": OLD, "volumes": [mount]}}}
+    monkeypatch.setattr(compose, "command", lambda arguments: json.dumps(config))
+    with pytest.raises(ValueError):
+        compose.data_directory()
+
+
+def test_compose_derives_data_source_from_resolved_configuration(tmp_path, monkeypatch):
+    helper.pin_image(tmp_path, OLD)
+    compose = helper.Compose(tmp_path)
+    config = {"services": {"tailbale": {"image": OLD, "volumes": [
+        {"type": "bind", "source": str(tmp_path / "host-data"), "target": "/data"},
+    ]}}}
+    monkeypatch.setattr(compose, "command", lambda arguments: json.dumps(config))
+    assert compose.data_directory() == tmp_path / "host-data"
+
+
+def test_compose_ignores_shell_image_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("TAILBALE_IMAGE", "untrusted/image:latest")
+    calls = []
+
+    def run(arguments, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    helper.Compose(tmp_path).command(["config", "--format", "json"])
+    assert "TAILBALE_IMAGE" not in calls[0]["env"]
+    assert calls[0]["timeout"] == 60
+    assert "shell" not in calls[0]
+
+
+def test_updater_refuses_remote_docker_daemon(tmp_path, monkeypatch):
+    compose = helper.Compose(tmp_path)
+    monkeypatch.setattr(compose, "run", lambda *_args: "ssh://example.invalid")
+    with pytest.raises(ValueError, match="requires a local Docker daemon"):
+        compose.require_local_daemon()
+
+
+def test_online_backup_failure_preserves_existing_backup_and_live_source(tmp_path):
+    destination = tmp_path / "retained.db"
+    destination.write_bytes(b"previous durable backup")
+    source = tmp_path / "missing.db"
+    with pytest.raises(sqlite3.OperationalError):
+        helper.backup_database(source, destination)
+    assert destination.read_bytes() == b"previous durable backup"
+    assert not source.exists()
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+@pytest.mark.parametrize("image,reported_version,running", [
+    (OLD, "1.2.0", True),
+    (NEW, "1.1.0", True),
+    (NEW, "1.2.0", False),
+])
+def test_health_gate_requires_exact_image_version_and_running_state(
+    tmp_path, monkeypatch, image, reported_version, running,
+):
+    compose = helper.Compose(tmp_path)
+    monkeypatch.setattr(compose, "container", lambda: {
+        "Config": {"Image": image},
+        "State": {"Running": running, "Health": {"Status": "healthy"}},
+    })
+    monkeypatch.setattr(compose, "probe_version", lambda: reported_version)
+    ticks = iter([0, 0, 121])
+    monkeypatch.setattr(helper.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(helper.time, "sleep", lambda _seconds: None)
+    with pytest.raises(TimeoutError):
+        compose.wait_healthy(NEW, "1.2.0")
+
+
+def test_health_gate_accepts_exact_healthy_candidate(tmp_path, monkeypatch):
+    compose = helper.Compose(tmp_path)
+    monkeypatch.setattr(compose, "container", lambda: {
+        "Config": {"Image": NEW},
+        "State": {"Running": True, "Health": {"Status": "healthy"}},
+    })
+    monkeypatch.setattr(compose, "probe_version", lambda: "1.2.0")
+    ticks = iter([0, 0])
+    monkeypatch.setattr(helper.time, "monotonic", lambda: next(ticks))
+    compose.wait_healthy(NEW, "1.2.0")
+
+
+def test_recovery_missing_backup_never_changes_pin_or_recreates(update):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    Path(update.state["state"]["backup_path"]).unlink()
+    update.compose.interrupt = False
+    update.events.clear()
+    update.run()
+    assert update.events == ["failed"]
+    assert helper.read_pin(update.project) == NEW
+
+
+def test_init_pins_without_docker_and_never_replaces_existing_pin(tmp_path, monkeypatch):
+    release = SimpleNamespace(version="1.2.0", image=NEW)
+    monkeypatch.setattr(helper, "fetch_release", lambda: release)
+    monkeypatch.setattr(helper.sys, "argv", ["update-tailbale.py", "--project-dir", str(tmp_path), "--init"])
+    monkeypatch.setattr(helper.Compose, "run", lambda *args: pytest.fail("init cannot deploy or invoke Docker"))
+    assert helper.main() == 0
+    assert helper.read_pin(tmp_path) == NEW
+    release.image = OLD
+    assert helper.main() == 0
+    assert helper.read_pin(tmp_path) == NEW
