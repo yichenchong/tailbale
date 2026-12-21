@@ -132,7 +132,7 @@ class TestHostDataDirBlankIsUnset:
 
     def test_unset_defaults_to_none(self, monkeypatch):
         monkeypatch.delenv("HOST_DATA_DIR", raising=False)
-        assert Settings().host_data_dir is None
+        assert Settings(_env_file=None).host_data_dir is None
 
 
 def test_empty_persisted_jwt_secret_is_regenerated(tmp_path):
