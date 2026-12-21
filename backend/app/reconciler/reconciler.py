@@ -90,9 +90,11 @@ def _reconcile_service_locked(
         ts_authkey, paths = steps.validate_and_prepare(db, service)
         cert_path = paths.certs_dir / service.hostname / "current" / "fullchain.pem"
 
-        steps.ensure_network(db, service, socket_path)
+        upstream_host = steps.ensure_network(db, service, socket_path)
         steps.ensure_cert(db, service, cert_path)
-        stage = steps.render_and_stage_config(db, service, paths.generated_dir, cert_path)
+        stage = steps.render_and_stage_config(
+            db, service, paths.generated_dir, cert_path, upstream_host=upstream_host
+        )
         steps.ensure_edge(db, service, ts_authkey, paths, socket_path)
 
         ts_ip = steps.detect_and_persist_ip(db, service, socket_path)

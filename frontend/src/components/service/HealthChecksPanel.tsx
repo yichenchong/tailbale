@@ -20,7 +20,7 @@ const CHECK_LABELS: Record<string, string> = {
 
 const CHECK_SUGGESTIONS: Record<string, string> = {
   upstream_container_present: "The upstream Docker container is not found. Ensure it is running.",
-  upstream_network_connected: "The upstream container is not connected to the edge network. Try re-running reconcile.",
+  upstream_network_connected: "The upstream network route is not ready. Check the edge network and, for host networking, the host gateway. Try re-running reconcile.",
   edge_container_present: "Edge container does not exist. Use 'Recreate Edge' to create it.",
   edge_container_running: "Edge container exists but is not running. Try 'Restart Edge'.",
   tailscale_ready: "Tailscale is not ready inside the edge container. Check the edge logs or recreate the edge.",

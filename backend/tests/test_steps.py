@@ -76,14 +76,14 @@ class TestValidateAndPrepareStep:
 class TestEnsureNetworkStep:
     def test_heals_stale_upstream_id(self, db_session, tmp_data_dir):
         svc = create_service_db(db_session, upstream_container_id="old_id")
-        with patch(_P_NETWORK, return_value=("edge_net", "new_id")):
+        with patch(_P_NETWORK, return_value=("edge_net", "new_id", None)):
             steps.ensure_network(db_session, svc, None)
         assert svc.upstream_container_id == "new_id"
         assert db_session.get(ServiceStatus, svc.id).phase == "creating_network"
 
     def test_unchanged_upstream_id_is_not_rewritten(self, db_session, tmp_data_dir):
         svc = create_service_db(db_session, upstream_container_id="same")
-        with patch(_P_NETWORK, return_value=("edge_net", "same")):
+        with patch(_P_NETWORK, return_value=("edge_net", "same", None)):
             steps.ensure_network(db_session, svc, None)
         assert svc.upstream_container_id == "same"
         assert db_session.get(ServiceStatus, svc.id).phase == "creating_network"
@@ -623,7 +623,7 @@ class TestIntermediatePhaseVisibility:
             patch(_P_RENDER, return_value="caddyfile content"),
             patch(_P_WRITE),
             patch(_P_CERT),
-            patch(_P_NETWORK, return_value=("net123", "upstream123")),
+            patch(_P_NETWORK, return_value=("net123", "upstream123", None)),
             patch(_P_CREATE_EDGE, return_value="cid"),
             patch(_P_FIND_EDGE, return_value=None),
             patch(_P_START),
@@ -669,7 +669,7 @@ class TestIntermediatePhaseVisibility:
             patch(_P_RENDER, return_value="caddyfile content"),
             patch(_P_WRITE),
             patch(_P_CERT),
-            patch(_P_NETWORK, return_value=("net123", "upstream123")),
+            patch(_P_NETWORK, return_value=("net123", "upstream123", None)),
             patch(_P_CREATE_EDGE, return_value="cid"),
             patch(_P_FIND_EDGE, return_value=None),
             patch(_P_START),
@@ -689,3 +689,27 @@ class TestIntermediatePhaseVisibility:
         mock_reload.assert_called_once()
         # ...and the missing network still surfaces loudly.
         assert result["phase"] == "failed"
+
+
+def test_host_route_staged_and_reloaded_on_gateway_or_mode_change(db_session, tmp_data_dir):
+    svc = create_service_db(db_session)
+    gen = Path(tmp_data_dir) / "gen"
+    (gen / svc.id).mkdir(parents=True)
+    cert = Path(tmp_data_dir) / "cert.pem"
+    with patch(_P_NETWORK, return_value=("net", "new-id", "172.29.2.1")):
+        route = steps.ensure_network(db_session, svc, None)
+    assert svc.upstream_container_id == "new-id"
+    stage = steps.render_and_stage_config(db_session, svc, gen, cert, upstream_host=route)
+    config = gen / svc.id / "Caddyfile"
+    assert f"reverse_proxy 172.29.2.1:{svc.upstream_port}" in config.read_text()
+    assert stage.config_changed
+    stage.reload_pending_path.unlink()
+    assert not steps.render_and_stage_config(
+        db_session, svc, gen, cert, upstream_host=route
+    ).config_changed
+    assert steps.render_and_stage_config(
+        db_session, svc, gen, cert, upstream_host="172.29.3.1"
+    ).config_changed
+    assert "172.29.3.1" in config.read_text()
+    assert steps.render_and_stage_config(db_session, svc, gen, cert).config_changed
+    assert f"reverse_proxy {svc.upstream_container_name}:{svc.upstream_port}" in config.read_text()

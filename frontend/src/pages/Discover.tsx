@@ -65,6 +65,7 @@ export default function Discover() {
       container_name: container.name,
       image: container.image,
       ports: JSON.stringify(container.ports),
+      network_mode: container.network_mode ?? "",
     })
     navigate(`/expose?${params}`)
   }

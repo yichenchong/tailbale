@@ -57,19 +57,22 @@ export function useExposeForm() {
   const containerName = searchParams.get("container_name") || ""
   const containerImage = searchParams.get("image") || ""
   const portsJson = searchParams.get("ports") || "[]"
-  const availablePorts = useMemo(() => parsePortsParam(portsJson), [portsJson])
+  const hostNetwork = searchParams.get("network_mode") === "host"
+  const availablePorts = useMemo(() => {
+    const ports = parsePortsParam(portsJson)
+    return hostNetwork ? ports.filter((p) => p.protocol === "tcp") : ports
+  }, [portsJson, hostNetwork])
   // Identifies "the container this form targets"; combines every value that
   // should reset the form/profile-detection state when it changes.
-  const resetKey = `${containerId}\u0000${containerName}\u0000${containerImage}\u0000${portsJson}`
+  const resetKey = `${containerId}\u0000${containerName}\u0000${containerImage}\u0000${portsJson}\u0000${hostNetwork}`
 
   // Form state
   const [name, setName] = useState(containerName)
   const [hostnamePrefix, setHostnamePrefix] = useState(
     defaultHostnamePrefix(containerName)
   )
-  const [port, setPort] = useState(
-    availablePorts.length > 0 ? availablePorts[0].container_port : "80"
-  )
+  const initialPort = hostNetwork ? "" : availablePorts[0]?.container_port ?? "80"
+  const [port, setPort] = useState(initialPort)
   const [scheme, setScheme] = useState("http")
   const [healthcheckPath, setHealthcheckPath] = useState("")
   const [preserveHost, setPreserveHost] = useState(true)
@@ -88,7 +91,7 @@ export function useExposeForm() {
     setSyncedFormResetKey(resetKey)
     setName(containerName)
     setHostnamePrefix(defaultHostnamePrefix(containerName))
-    setPort(availablePorts.length > 0 ? availablePorts[0].container_port : "80")
+    setPort(initialPort)
     setScheme("http")
     setHealthcheckPath("")
     setPreserveHost(true)
@@ -120,14 +123,15 @@ export function useExposeForm() {
             setDetectedProfile(res.detected_profile)
             setProfileData(res.profile)
             setAppProfile(res.detected_profile)
-            // Apply profile defaults. Only override the port when the
-            // recommended port is actually exposed by the container; otherwise
-            // the <select> can't represent it and submission would 422.
-            const rec = res.profile.recommended_port
-            const recExposed =
-              availablePorts.length === 0 ||
-              availablePorts.some((p) => String(p.container_port) === String(rec))
-            if (recExposed) setPort(String(rec))
+            // A host port must be chosen by the operator: the hint could be
+            // stale or belong to an unrelated listener on the shared host.
+            if (!hostNetwork) {
+              const recommended = String(res.profile.recommended_port)
+              if (availablePorts.length === 0 ||
+                  availablePorts.some((p) => p.container_port === recommended)) {
+                setPort(recommended)
+              }
+            }
             if (res.profile.healthcheck_path) setHealthcheckPath(res.profile.healthcheck_path)
             setPreserveHost(res.profile.preserve_host_header)
           }
@@ -137,7 +141,7 @@ export function useExposeForm() {
     return () => {
       profileRequest.invalidate()
     }
-  }, [containerId, containerName, containerImage, availablePorts, profileRequest])
+  }, [containerId, containerName, containerImage, availablePorts, hostNetwork, profileRequest])
 
   const baseDomain = settings?.general.base_domain || "example.com"
   const normalizedName = name.trim()
@@ -236,6 +240,7 @@ export function useExposeForm() {
     profileData,
     containerName,
     availablePorts,
+    hostNetwork,
     name,
     setName,
     hostnamePrefix,

@@ -35,7 +35,7 @@ class TestReconcileService:
     @patch(_P_START)
     @patch(_P_FIND_EDGE)
     @patch(_P_CREATE_EDGE)
-    @patch(_P_NETWORK, return_value=("net123", "upstream123"))
+    @patch(_P_NETWORK, return_value=("net123", "upstream123", None))
     @patch(_P_CERT)
     @patch(_P_WRITE)
     @patch(_P_RENDER)
@@ -74,7 +74,7 @@ class TestReconcileService:
         events = db_session.query(Event).filter(Event.kind == "reconcile_completed").all()
         assert len(events) == 1
 
-    @patch(_P_NETWORK, return_value=("net123", "upstream123"))
+    @patch(_P_NETWORK, return_value=("net123", "upstream123", None))
     @patch(_P_CREATE_EDGE)
     @patch(_P_DNS)
     @patch(_P_SECRET)
@@ -134,7 +134,7 @@ class TestReconcileService:
     @patch(_P_START)
     @patch(_P_FIND_EDGE)
     @patch(_P_CREATE_EDGE)
-    @patch(_P_NETWORK, return_value=("net123", "upstream123"))
+    @patch(_P_NETWORK, return_value=("net123", "upstream123", None))
     @patch(_P_CERT)
     @patch(_P_WRITE)
     @patch(_P_RENDER)
@@ -151,7 +151,7 @@ class TestReconcileService:
         mock_render.return_value = "caddyfile content"
         mock_find_edge.return_value = None
         mock_create_edge.return_value = "container123"
-        mock_network.return_value = ("net123", "fresh456")
+        mock_network.return_value = ("net123", "fresh456", "172.29.2.1")
         mock_ts_ip.return_value = "100.64.0.1"
         mock_health.return_value = {"edge_container_running": True}
         mock_aggregate.return_value = "healthy"
@@ -161,6 +161,8 @@ class TestReconcileService:
         updated = db_session.get(Service, svc.id)
         assert updated is not None
         assert updated.upstream_container_id == "fresh456"
+        mock_render.assert_called_once_with(svc, upstream_host="172.29.2.1")
+        mock_write.assert_called_once_with(svc, tmp_data_dir / "generated", upstream_host="172.29.2.1")
 
     @patch(_P_HEALTH)
     @patch(_P_AGGREGATE)
@@ -169,7 +171,7 @@ class TestReconcileService:
     @patch(_P_START)
     @patch(_P_FIND_EDGE)
     @patch(_P_CREATE_EDGE)
-    @patch(_P_NETWORK, return_value=("net123", "upstream123"))
+    @patch(_P_NETWORK, return_value=("net123", "upstream123", None))
     @patch(_P_CERT)
     @patch(_P_WRITE)
     @patch(_P_RENDER)
@@ -208,7 +210,7 @@ class TestReconcileService:
     @patch(_P_START)
     @patch(_P_FIND_EDGE)
     @patch(_P_CREATE_EDGE)
-    @patch(_P_NETWORK, return_value=("net123", "upstream123"))
+    @patch(_P_NETWORK, return_value=("net123", "upstream123", None))
     @patch(_P_CERT)
     @patch(_P_WRITE)
     @patch(_P_RENDER)
@@ -244,7 +246,7 @@ class TestReconcileService:
     @patch(_P_START)
     @patch(_P_FIND_EDGE)
     @patch(_P_CREATE_EDGE)
-    @patch(_P_NETWORK, return_value=("net123", "upstream123"))
+    @patch(_P_NETWORK, return_value=("net123", "upstream123", None))
     @patch(_P_CERT)
     @patch(_P_WRITE)
     @patch(_P_RENDER)
@@ -287,7 +289,7 @@ class TestReconcileService:
     @patch(_P_START)
     @patch(_P_FIND_EDGE)
     @patch(_P_CREATE_EDGE)
-    @patch(_P_NETWORK, return_value=("net123", "upstream123"))
+    @patch(_P_NETWORK, return_value=("net123", "upstream123", None))
     @patch(_P_CERT)
     @patch(_P_WRITE)
     @patch(_P_RENDER)
@@ -326,7 +328,7 @@ class TestReconcileService:
     @patch(_P_START)
     @patch(_P_FIND_EDGE)
     @patch(_P_CREATE_EDGE)
-    @patch(_P_NETWORK, return_value=("net123", "upstream123"))
+    @patch(_P_NETWORK, return_value=("net123", "upstream123", None))
     @patch(_P_CERT)
     @patch(_P_WRITE)
     @patch(_P_RENDER)

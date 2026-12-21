@@ -417,3 +417,27 @@ Navigate to **Services** in the sidebar.
 | 13 | Authentication and sessions |
 | 14 | Edge cases and validation |
 | 15 | Persistence across restarts |
+
+## Host-networked upstreams (Linux Docker)
+
+Use a disposable host-networked HTTP service listening on an unused port
+and bound to all interfaces, or a test instance of Jellyfin.
+
+- [ ] Discover the host-networked container. Verify the port starts blank,
+      even when there are image or profile suggestions, and that Create is
+      disabled until a port is entered. UDP image ports are not suggested.
+- [ ] Enter the actual TCP listening port, even if it is not suggested.
+      Verify a detected profile does not replace it.
+- [ ] Expose it and reconcile. Inspect its dedicated `edge_net_*` network:
+      the edge container is attached, but the upstream remains in host mode.
+- [ ] Inspect the generated Caddyfile: the reverse proxy targets the IPv4
+      gateway of that edge network and the configured listening port.
+- [ ] Open the HTTPS URL over Tailscale and confirm a healthy service after
+      multiple health and reconcile cycles.
+- [ ] Recreate the upstream with the same name; confirm the saved container
+      ID is refreshed and the route still works.
+- [ ] Recreate the disposable upstream in bridge mode on the same internal
+      port; reconcile and check that Docker DNS is used instead. Switch it
+      back to host mode and verify the gateway route returns.
+- [ ] Delete the exposure; confirm the dedicated edge/bridge is removed
+      without changing or removing the host-networked upstream.

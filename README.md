@@ -56,6 +56,7 @@ See [DEPLOY.md](DEPLOY.md) for detailed deployment instructions, environment var
 
 ## Notable Behavior
 
+- **Host-networked upstreams** — the edge keeps its own bridge and Tailscale identity, but Caddy connects to the bridge's IPv4 host gateway rather than attaching the upstream. Enter the actual HTTP(S) listening port; Docker image port metadata is only a suggestion. The app must listen on the gateway address or all host interfaces (not just loopback), and host firewall rules must permit the connection. For HTTPS upstreams, normal certificate verification still applies to the gateway address. Host-networked apps share the host port space; Tailbale cannot prove which process owns a given host port or provide per-app network isolation in this mode.
 - **Edge container per service** — each exposure gets its own Docker network, edge container, Tailscale identity, and certificate material.
 - **Developer Mode** — in **Settings → General**, enable Developer Mode to reveal the **Developer** tab with:
   - `Reset setup_complete`

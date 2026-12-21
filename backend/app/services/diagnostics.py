@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from app.adapters.cloudflare_adapter import CloudflareAPIError, verify_zone
 from app.edge.docker_client import docker_client, resolve_socket
+from app.edge.network_manager import is_host_networked
 from app.reconciler import reconcile_loop
 from app.schemas.services import (
     ContainerPortInfo,
@@ -188,7 +189,10 @@ def _parse_ports(container) -> list[ContainerPortInfo]:
     port_data = container.attrs.get("NetworkSettings", {}).get("Ports") or {}
     exposed_ports = container.attrs.get("Config", {}).get("ExposedPorts") or {}
     port_specs = dict.fromkeys(exposed_ports, None)
-    port_specs.update(port_data)
+    # Host-mode containers have no port mappings. EXPOSE is only a hint,
+    # not a list of actual listening sockets on the shared host namespace.
+    if not is_host_networked(container):
+        port_specs.update(port_data)
     for container_port, bindings in port_specs.items():
         # container_port looks like "80/tcp"
         port_num, _, proto = container_port.partition("/")
@@ -258,6 +262,7 @@ def list_discoverable_containers(
                     state=c.attrs.get("State", {}).get("Status", c.status),
                     ports=_parse_ports(c),
                     networks=_parse_networks(c),
+                    network_mode=c.attrs.get("HostConfig", {}).get("NetworkMode"),
                     labels=c.labels or {},
                 ))
             return DiscoveryResponse(containers=result, total=len(result))
@@ -301,6 +306,11 @@ def _validate_upstream_port(container, requested_port: int) -> None:
     the user may know better.
     """
     try:
+        # Host-mode ports are chosen by the application, not Docker publishing.
+        # Image metadata can be incomplete or stale; allow the operator
+        # to supply the actual listening port (schema validates its range).
+        if is_host_networked(container):
+            return
         # container.attrs["Config"]["ExposedPorts"] → {"80/tcp": {}, "443/tcp": {}}
         exposed = container.attrs.get("Config", {}).get("ExposedPorts") or {}
         # Also check host-published ports under NetworkSettings

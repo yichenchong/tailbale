@@ -3,7 +3,8 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom"
 import ExposeService from "@/pages/ExposeService"
-import { mockCreatedService, mockSettings, stubSettingsFetch } from "./exposeServiceTestUtils"
+import { exposeFetchRouter, mockCreatedService, mockSettings, stubSettingsFetch } from "./exposeServiceTestUtils"
+import type { ProfileDetectResponse } from "@/lib/api/profiles"
 
 beforeEach(() => {
   vi.restoreAllMocks()
@@ -334,5 +335,69 @@ describe("ExposeService page - prefill", () => {
     })
     const prefix = screen.getByText("Hostname Prefix").closest("label")!.querySelector("input")!
     expect(prefix).toHaveValue("web")
+  })
+})
+
+describe("ExposeService page - host networking", () => {
+  const imagePorts = [
+    { container_port: "8096", host_port: null, protocol: "tcp" },
+    { container_port: "7359", host_port: null, protocol: "udp" },
+  ]
+
+  it.each([
+    { name: "TCP and UDP image hints", ports: imagePorts, expectedHints: ["8096"] },
+    { name: "no image hints", ports: [], expectedHints: [] },
+  ])("requires an explicit host port with $name", async ({ ports, expectedHints }) => {
+    const hints = encodeURIComponent(JSON.stringify(ports))
+    render(
+      <MemoryRouter initialEntries={[`/expose?container_id=c1&container_name=Jellyfin&network_mode=host&ports=${hints}`]}>
+        <ExposeService />
+      </MemoryRouter>
+    )
+    const port = screen.getByRole<HTMLInputElement>("spinbutton", { name: "Upstream Port" })
+    const create = screen.getByRole("button", { name: "Create Service" })
+    expect(port).toHaveValue(null)
+    expect(Array.from(port.list!.options, (option) => option.value)).toEqual(expectedHints)
+    expect(create).toBeDisabled()
+
+    fireEvent.change(port, { target: { value: "9096" } })
+    await waitFor(() => expect(create).toBeEnabled())
+    fireEvent.change(port, { target: { value: "" } })
+    expect(create).toBeDisabled()
+  })
+
+  it("submits the chosen host port even when profile detection finishes later", async () => {
+    const profile = Promise.withResolvers<ProfileDetectResponse>()
+    const fetchMock = exposeFetchRouter({ profile: profile.promise })
+    vi.stubGlobal("fetch", fetchMock)
+    render(
+      <MemoryRouter initialEntries={["/expose?container_id=c1&container_name=Jellyfin&image=jellyfin:latest&network_mode=host"]}>
+        <Routes>
+          <Route path="/expose" element={<ExposeService />} />
+          <Route path="/services/:id" element={<p>Service created</p>} />
+        </Routes>
+      </MemoryRouter>
+    )
+
+    const port = screen.getByRole<HTMLInputElement>("spinbutton", { name: "Upstream Port" })
+    fireEvent.change(port, { target: { value: "9096" } })
+    profile.resolve({
+      detected_profile: "jellyfin",
+      profile: {
+        name: "Jellyfin",
+        recommended_port: 8096,
+        healthcheck_path: null,
+        preserve_host_header: true,
+        post_setup_reminder: null,
+        image_patterns: ["jellyfin"],
+      },
+    })
+
+    await screen.findByText(/Suggested port: 8096/)
+    expect(Array.from(port.list!.options, (option) => option.value)).toEqual(["8096"])
+    await userEvent.click(screen.getByRole("button", { name: "Create Service" }))
+    await screen.findByText("Service created")
+    const create = fetchMock.mock.calls.find(([, opts]) => opts?.method === "POST")
+    expect(JSON.parse(String(create?.[1]?.body))).toMatchObject({ upstream_port: 9096 })
   })
 })

@@ -283,6 +283,7 @@ class DiscoveredContainer(BaseModel):
     state: str
     ports: list[ContainerPortInfo]
     networks: list[str]
+    network_mode: str | None = None
     labels: dict[str, str]
 
 

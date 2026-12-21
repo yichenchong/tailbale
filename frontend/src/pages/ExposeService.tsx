@@ -12,6 +12,7 @@ export default function ExposeService() {
     profileData,
     containerName,
     availablePorts,
+    hostNetwork,
     name,
     setName,
     hostnamePrefix,
@@ -39,6 +40,10 @@ export default function ExposeService() {
     goBack,
   } = useExposeForm()
 
+  const profilePort = profileData ? String(profileData.recommended_port) : null
+  const upstreamHost = hostNetwork ? "host gateway" : containerName
+  const upstreamPreview = hostNetwork && !port ? "Choose a host port" : `${scheme}://${upstreamHost}:${port}`
+
   // --- Wizard form ---
   return (
     <div>
@@ -65,9 +70,15 @@ export default function ExposeService() {
             <Info className="mt-0.5 h-4 w-4 shrink-0" />
             <div className="space-y-1">
               <span>
-                Detected <strong>{profileData.name}</strong> profile. Defaults have been applied
-                (port {profileData.recommended_port}
-                {profileData.healthcheck_path ? `, healthcheck ${profileData.healthcheck_path}` : ""}).
+                Detected <strong>{profileData.name}</strong> profile.{" "}
+                {hostNetwork ? (
+                  <>Suggested port: {profileData.recommended_port}.</>
+                ) : (
+                  <>
+                    Defaults have been applied (port {profileData.recommended_port}
+                    {profileData.healthcheck_path ? `, healthcheck ${profileData.healthcheck_path}` : ""}).
+                  </>
+                )}
               </span>
               {profileData.post_setup_reminder && (
                 <p className="text-blue-900">
@@ -113,7 +124,7 @@ export default function ExposeService() {
         {/* Port */}
         <label className="block">
           <span className="text-sm font-medium text-zinc-700">Upstream Port</span>
-          {availablePorts.length > 0 ? (
+          {availablePorts.length > 0 && !hostNetwork ? (
             <select
               value={port}
               onChange={(e) => setPort(e.target.value)}
@@ -129,6 +140,9 @@ export default function ExposeService() {
           ) : (
             <input
               type="number"
+              list={hostNetwork ? "host-port-hints" : undefined}
+              aria-describedby={hostNetwork ? "host-port-help" : undefined}
+              required={hostNetwork}
               value={port}
               onChange={(e) => setPort(e.target.value)}
               min={1}
@@ -137,6 +151,21 @@ export default function ExposeService() {
             />
           )}
         </label>
+        {hostNetwork && (
+          <>
+            <datalist id="host-port-hints">
+              {availablePorts.map((p) => (
+                <option key={p.container_port} value={p.container_port} />
+              ))}
+              {profilePort && !availablePorts.some((p) => p.container_port === profilePort) && (
+                <option value={profilePort} />
+              )}
+            </datalist>
+            <p id="host-port-help" className="text-xs text-zinc-500">
+              Confirm the app's HTTP(S) listening port. Suggestions are not verified; this port may belong to another service on the Docker host.
+            </p>
+          </>
+        )}
 
         {/* Scheme */}
         <label className="block">
@@ -213,7 +242,7 @@ export default function ExposeService() {
             </div>
             <div className="flex gap-2">
               <dt className="text-zinc-500">Upstream:</dt>
-              <dd className="font-medium text-zinc-700">{scheme}://{containerName}:{port}</dd>
+              <dd className="font-medium text-zinc-700">{upstreamPreview}</dd>
             </div>
             <div className="flex gap-2">
               <dt className="text-zinc-500">Network:</dt>
