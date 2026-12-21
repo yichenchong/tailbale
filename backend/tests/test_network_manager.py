@@ -315,7 +315,7 @@ class TestEnsureNetwork:
         mock_client.containers.get.return_value = mock_container
 
         result = ensure_network("edge_net_test", "app_container_id")
-        assert result == ("new_net_id", mock_container.id)
+        assert result == ("new_net_id", mock_container.id, None)
 
     @patch("app.edge.network_manager.docker.DockerClient")
     def test_idempotent_when_network_and_connection_exist(self, mock_cls):
@@ -336,7 +336,7 @@ class TestEnsureNetwork:
 
         result = ensure_network("edge_net_test", "app_cid")
 
-        assert result == ("net_existing", "app_cid")
+        assert result == ("net_existing", "app_cid", None)
         mock_client.networks.create.assert_not_called()
         existing_net.connect.assert_not_called()
 
@@ -513,3 +513,35 @@ class TestReconcileAdditionalEdgeNetworks:
         # Must not raise despite the disconnect failure.
         reconcile_additional_edge_networks("edge_opencloud", "edge_net_opencloud", [])
         old_network.disconnect.assert_called_once_with(mock_container, force=True)
+
+
+def test_host_gateway_route_does_not_attach_host_container():
+    with patch("app.edge.network_manager.docker.DockerClient") as cls:
+        client = cls.from_env.return_value
+        network = client.networks.get.return_value
+        network.id = "net"
+        network.attrs = {"IPAM": {"Config": [
+            {"Gateway": "fd00::1"}, {"Gateway": "172.29.2.1"},
+        ]}}
+        app = MagicMock(id="new-id", attrs={"HostConfig": {"NetworkMode": "host"}})
+        client.containers.get.side_effect = [
+            docker.errors.NotFound("stale"), app, app,
+        ]
+
+        assert ensure_network("edge", "old-id", app_container_name="Jellyfin") == (
+            "net", "new-id", "172.29.2.1",
+        )
+        assert ensure_network("edge", "new-id") == ("net", "new-id", "172.29.2.1")
+        network.connect.assert_not_called()
+        client.networks.create.assert_not_called()
+
+
+def test_host_gateway_missing_fails_without_connecting():
+    with patch("app.edge.network_manager.docker.DockerClient") as cls:
+        client = cls.from_env.return_value
+        network = client.networks.get.return_value
+        network.attrs = {"IPAM": {"Config": [{"Gateway": "fd00::1"}]}}
+        client.containers.get.return_value.attrs = {"HostConfig": {"NetworkMode": "host"}}
+        with pytest.raises(ValueError, match="no IPv4 host gateway"):
+            ensure_network("edge", "app")
+        network.connect.assert_not_called()

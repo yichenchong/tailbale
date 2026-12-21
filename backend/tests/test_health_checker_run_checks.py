@@ -508,3 +508,26 @@ class TestGetLiveTailscaleIp:
             assert health_checker.get_live_tailscale_ip(service) == "100.64.0.9"
 
         mock_close.assert_called_once_with(client)
+
+
+def test_host_network_health_checks_gateway_and_edge_membership(db_session, tmp_data_dir):
+    from app.edge.config_renderer import write_caddyfile
+
+    service = create_service_in_db(db_session)
+    client = MagicMock()
+    client.containers.get.return_value = MagicMock(
+        status="running", attrs={"HostConfig": {"NetworkMode": "host"}}
+    )
+    network = client.networks.get.return_value
+    network.attrs = {
+        "IPAM": {"Config": [{"Gateway": "172.29.2.1"}]},
+        "Containers": {"edge-id": {"Name": service.edge_container_name}},
+    }
+    write_caddyfile(service, tmp_data_dir, upstream_host="172.29.2.1")
+    assert docker_checks._check_upstream_network(client, service, tmp_data_dir)
+    network.attrs["IPAM"]["Config"][0]["Gateway"] = "172.29.3.1"
+    assert not docker_checks._check_upstream_network(client, service, tmp_data_dir)
+    write_caddyfile(service, tmp_data_dir, upstream_host="172.29.3.1")
+    assert docker_checks._check_upstream_network(client, service, tmp_data_dir)
+    network.attrs["Containers"] = {}
+    assert not docker_checks._check_upstream_network(client, service, tmp_data_dir)

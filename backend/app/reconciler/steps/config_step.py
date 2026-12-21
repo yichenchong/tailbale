@@ -28,7 +28,8 @@ def _cert_fingerprint(cert_path: Path) -> str | None:
 
 
 def render_and_stage_config(
-    db: Session, service: Service, generated_dir: Path, cert_path: Path
+    db: Session, service: Service, generated_dir: Path, cert_path: Path,
+    *, upstream_host: str | None = None
 ) -> _ConfigStage:
     """Rendering-config step: render the Caddyfile, diff it, and set reload markers.
 
@@ -36,7 +37,7 @@ def render_and_stage_config(
     the reload step.
     """
     _update_phase(db, service.id, "rendering_config", "Generating Caddy configuration")
-    new_config = config_renderer.render_caddyfile(service)
+    new_config = config_renderer.render_caddyfile(service, upstream_host=upstream_host)
     service_config_dir = generated_dir / service.id
     existing_path = service_config_dir / "Caddyfile"
     # ".reload_pending" marks that the on-disk Caddyfile changed but the running
@@ -68,7 +69,7 @@ def render_and_stage_config(
         # a bare write_text wouldn't fsync, so a power-loss could lose the marker
         # and reintroduce the very changed-config-without-pending-reload desync.
         atomic_write_text(reload_pending_path, "1")
-        config_renderer.write_caddyfile(service, generated_dir)
+        config_renderer.write_caddyfile(service, generated_dir, upstream_host=upstream_host)
     elif cert_changed:
         # Config unchanged but the cert on disk was renewed — force a reload so
         # the edge actually serves the new certificate.

@@ -14,6 +14,7 @@ export interface DiscoveredContainer {
   state: string
   ports: ContainerPort[]
   networks: string[]
+  network_mode?: string | null
   labels: Record<string, string>
 }
 

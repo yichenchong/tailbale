@@ -80,7 +80,7 @@ def run_health_checks(
             client, service
         )
         checks["upstream_network_connected"] = docker_checks._check_upstream_network(
-            client, service
+            client, service, generated_dir
         )
 
         # --- Edge container ---

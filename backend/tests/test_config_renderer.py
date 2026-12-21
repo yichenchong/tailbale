@@ -359,3 +359,17 @@ class TestWriteCaddyfile:
         path = write_caddyfile(svc, tmp_path)
         assert path.exists()
         assert path.read_text(encoding="utf-8").startswith("{")
+
+
+@pytest.mark.parametrize(("scheme", "port", "expected"), [
+    ("http", 8096, "reverse_proxy 172.29.2.1:8096"),
+    ("https", 443, "reverse_proxy https://172.29.2.1:443"),
+    ("https", 80, "reverse_proxy 172.29.2.1:80"),
+])
+def test_host_gateway_preserves_upstream_scheme(scheme, port, expected):
+    svc = _make_service(upstream_scheme=scheme, upstream_port=port)
+    rendered = render_caddyfile(svc, upstream_host="172.29.2.1")
+    assert expected in rendered
+    if scheme == "https" and port == 80:
+        assert "transport http {" in rendered
+        assert "\t\t\ttls" in rendered

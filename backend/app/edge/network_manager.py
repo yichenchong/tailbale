@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from ipaddress import IPv4Address
 
 import docker
 
@@ -139,31 +140,52 @@ def connect_container(
     with docker_client(socket_path) as client:
         network = client.networks.get(network_name)
         container = _resolve_container(client, container_id, container_name)
+        container.reload()
+        return _connect_resolved(network, container, network_name)
 
-        # Check if already connected
+
+def is_host_networked(container) -> bool:
+    """Host-mode containers have no independent Docker network endpoint."""
+    return container.attrs.get("HostConfig", {}).get("NetworkMode") == "host"
+
+
+def host_gateway(network) -> str:
+    """Return the IPv4 gateway on the edge's own Docker bridge, not the
+    orchestrator's default route (the Docker daemon may even be remote).
+    """
+    for config in (network.attrs.get("IPAM") or {}).get("Config") or []:
+        try:
+            return str(IPv4Address(config.get("Gateway")))
+        except (ValueError, TypeError):
+            continue
+    raise ValueError(f"Edge network {network.name} has no IPv4 host gateway")
+
+
+def _connect_resolved(network, container, network_name: str) -> str:
+    # Check if already connected
+    connected_networks = container.attrs.get("NetworkSettings", {}).get("Networks", {})
+    if network_name in connected_networks:
+        logger.info("Container %s already on network %s", container.id, network_name)
+        return container.id
+
+    try:
+        network.connect(container)
+    except docker.errors.APIError as exc:
+        message = str(exc).lower()
+        if "already exists" not in message and "already connected" not in message:
+            raise
         container.reload()
         connected_networks = container.attrs.get("NetworkSettings", {}).get("Networks", {})
-        if network_name in connected_networks:
-            logger.info("Container %s already on network %s", container.id, network_name)
-            return container.id
-
-        try:
-            network.connect(container)
-        except docker.errors.APIError as exc:
-            message = str(exc).lower()
-            if "already exists" not in message and "already connected" not in message:
-                raise
-            container.reload()
-            connected_networks = container.attrs.get("NetworkSettings", {}).get("Networks", {})
-            if network_name not in connected_networks:
-                raise
-            logger.info(
-                "Container %s became connected to network %s during connect",
-                container.id, network_name,
-            )
-            return container.id
-        logger.info("Connected container %s to network %s", container.id, network_name)
+        if network_name not in connected_networks:
+            raise
+        logger.info(
+            "Container %s became connected to network %s during connect",
+            container.id, network_name,
+        )
         return container.id
+    logger.info("Connected container %s to network %s", container.id, network_name)
+    return container.id
+
 
 def _custom_aliases(container, network_name: str) -> set[str]:
     """Return non-automatic aliases Docker reports for a container endpoint."""
@@ -299,16 +321,20 @@ def ensure_network(
     app_container_id: str,
     socket_path: str | None = None,
     app_container_name: str | None = None,
-) -> tuple[str, str]:
-    """Idempotent: create network if absent, connect app container if not connected.
+) -> tuple[str, str, str | None]:
+    """Ensure the edge bridge and resolve the upstream route.
 
-    Returns ``(network_id, resolved_container_id)``.
+    Returns (network ID, resolved application ID, host gateway or None).
+    None means the normal Docker DNS route via the application name.
     """
     network_id = create_network(network_name, socket_path)
-    resolved_container_id = connect_container(
-        network_name,
-        app_container_id,
-        socket_path,
-        app_container_name,
-    )
-    return network_id, resolved_container_id
+    with docker_client(socket_path) as client:
+        network = client.networks.get(network_name)
+        container = _resolve_container(client, app_container_id, app_container_name)
+        container.reload()
+        if is_host_networked(container):
+            gateway = host_gateway(network)
+            logger.info("Using host gateway %s for %s", gateway, container.id)
+            return network_id, container.id, gateway
+        resolved_id = _connect_resolved(network, container, network_name)
+        return network_id, resolved_id, None

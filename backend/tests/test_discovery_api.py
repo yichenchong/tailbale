@@ -403,3 +403,22 @@ class TestListContainers:
         mock_docker_cls.from_env.assert_called_once_with()
         mock_docker_cls.assert_not_called()  # base_url constructor must not be used
         mock_from_env_client.close.assert_called_once()
+
+
+def test_host_network_port_discovery_and_manual_port(client):
+    from app.services.diagnostics import _validate_upstream_port
+
+    app = _make_mock_container(name="Jellyfin", networks={"host": {}}, ports=None)
+    app.attrs["HostConfig"] = {"NetworkMode": "host", "PortBindings": {"80/tcp": [{"HostPort": "8080"}]}}
+    app.attrs["Config"]["ExposedPorts"] = {"8096/tcp": {}, "7359/udp": {}}
+    with patch("app.services.diagnostics.docker.DockerClient") as cls:
+        cls.return_value.containers.list.return_value = [app]
+        response = client.get("/api/discovery/containers")
+    assert response.status_code == 200
+    discovered = response.json()["containers"][0]
+    assert discovered["network_mode"] == "host"
+    assert discovered["ports"] == [
+        {"container_port": "8096", "host_port": None, "protocol": "tcp"},
+        {"container_port": "7359", "host_port": None, "protocol": "udp"},
+    ]
+    _validate_upstream_port(app, 9096)  # real port may differ from EXPOSE

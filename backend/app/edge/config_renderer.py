@@ -32,13 +32,13 @@ def render_snippet_block(snippet: str) -> str:
     return "\n" + "\n".join(f"\t{line}" for line in snippet.strip().splitlines())
 
 
-def render_caddyfile(service: Service) -> str:
+def render_caddyfile(service: Service, *, upstream_host: str | None = None) -> str:
     """Generate a deterministic Caddyfile from a service's desired state.
 
     The generated config follows the spec in section 22.1:
     - auto_https off (certs are mounted from the orchestrator)
     - TLS with file-based certs
-    - reverse_proxy to upstream container via Docker DNS
+    - reverse_proxy via Docker DNS or the edge bridge gateway for host mode
     """
     preserve_host_block = ""
     if not service.preserve_host_header:
@@ -50,7 +50,7 @@ def render_caddyfile(service: Service) -> str:
     if service.custom_caddy_snippet:
         custom_snippet = render_snippet_block(service.custom_caddy_snippet)
 
-    upstream = f"{service.upstream_container_name}:{service.upstream_port}"
+    upstream = f"{upstream_host or service.upstream_container_name}:{service.upstream_port}"
 
     # Caddy's reverse_proxy defaults to plain HTTP, so we only emit a scheme
     # when the upstream speaks HTTPS.  Caddy rejects an explicit scheme that
@@ -107,14 +107,16 @@ def render_caddyfile(service: Service) -> str:
     return "\n".join(lines)
 
 
-def write_caddyfile(service: Service, generated_dir: str | Path) -> Path:
+def write_caddyfile(
+    service: Service, generated_dir: str | Path, *, upstream_host: str | None = None
+) -> Path:
     """Write the Caddyfile for a service to disk. Returns the file path."""
     generated_dir = Path(generated_dir)
     service_dir = generated_dir / service.id
     service_dir.mkdir(parents=True, exist_ok=True)
     caddyfile_path = service_dir / "Caddyfile"
 
-    content = render_caddyfile(service)
+    content = render_caddyfile(service, upstream_host=upstream_host)
 
     # Reclaim stale temp files orphaned by a previous writer that was hard-killed
     # (SIGKILL / power loss) between creating its temp and the atomic rename: the
