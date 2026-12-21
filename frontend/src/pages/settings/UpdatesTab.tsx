@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { Loader2 } from "lucide-react"
 import { api, type UpdatePhase } from "@/lib/api"
+import { UnauthorizedError } from "@/lib/api/core"
 import { useLatestRequest } from "@/lib/useLatestRequest"
 import { useResource } from "@/lib/useResource"
 import { errorMessage } from "@/lib/utils"
@@ -16,23 +17,45 @@ const phaseLabels: Record<UpdatePhase, string> = {
   failed: "Update failed",
 }
 
+const sessionExpiredMessage = "Your session expired. Sign in to see the current update status."
+const mapStatusError = (error: unknown) =>
+  error instanceof UnauthorizedError ? sessionExpiredMessage : errorMessage(error)
+
 export function UpdatesTab() {
   const [queueing, setQueueing] = useState(false)
-  const [actionError, setActionError] = useState("")
+  const [failedSubmission, setFailedSubmission] = useState<{
+    version: string
+    priorJobId?: string
+    message: string
+  } | null>(null)
   const queueRequest = useLatestRequest()
   const queueInFlight = useRef(false)
   const statusFetcher = useCallback(() => api.updates.status(), [])
-  const { data: status, loading, error, refresh, setData } = useResource(statusFetcher)
+  const { data: status, loading, error, refresh, setData } = useResource(statusFetcher, {
+    mapError: mapStatusError,
+  })
   const phase = status?.job?.phase
   const active = !!phase && phase !== "succeeded" && phase !== "rolled_back" && phase !== "failed"
-  const pollMs = active || error ? 2000 : status?.enabled ? 15000 : undefined
+  const sessionExpired = error === sessionExpiredMessage
+  const pollMs = sessionExpired ? undefined : active || error ? 2000 : status?.enabled ? 15000 : undefined
+  const acceptedSubmission = status?.job && failedSubmission &&
+    status.job.version === failedSubmission.version && status.job.id !== failedSubmission.priorJobId
 
   // Keep the last known job visible while the main container is unavailable.
   // Pausing during POST lets its authoritative response invalidate older GETs.
   useEffect(() => {
     if (!pollMs || queueing) return
-    const timer = setInterval(() => { void refresh({ background: true }) }, pollMs)
-    return () => clearInterval(timer)
+    let stopped = false
+    let timer: number
+    const poll = async () => {
+      await refresh({ background: true })
+      if (!stopped) timer = window.setTimeout(poll, pollMs)
+    }
+    timer = window.setTimeout(poll, pollMs)
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
   }, [pollMs, queueing, refresh])
 
   const releaseFetcher = useCallback(async () => ({
@@ -45,9 +68,10 @@ export function UpdatesTab() {
     error: checkError,
     refresh: checkRelease,
   } = useResource(releaseFetcher, { immediate: false })
-  const currentCheck = checked?.currentVersion === status?.current_version ? checked : null
+  const currentCheck = !checkError && checked?.currentVersion === status?.current_version ? checked : null
   const release = currentCheck?.release
-  const canUpdate = !!status?.enabled && status.helper_online && !active && !queueing && !error
+  const canUpdate = !!status?.enabled && status.helper_online && !status.job?.recovery_required &&
+    !active && !queueing && !error
 
   const install = async () => {
     if (!status || !canUpdate || !release || queueInFlight.current) return
@@ -55,7 +79,7 @@ export function UpdatesTab() {
     queueInFlight.current = true
     const token = queueRequest.next()
     setQueueing(true)
-    setActionError("")
+    setFailedSubmission(null)
     setData(status)
     try {
       const job = await api.updates.queue(release.version)
@@ -63,7 +87,11 @@ export function UpdatesTab() {
       setData({ ...status, job })
     } catch (e) {
       if (!queueRequest.isCurrent(token)) return
-      setActionError(errorMessage(e, "Could not confirm the update request. Check the update status before retrying."))
+      setFailedSubmission({
+        version: release.version,
+        priorJobId: status.job?.id,
+        message: errorMessage(e, "Could not confirm the update request. Check the update status before retrying."),
+      })
       // A lost response does not imply the helper rejected the request.
       void refresh({ background: true })
     } finally {
@@ -131,14 +159,19 @@ export function UpdatesTab() {
         </div>
       )}
 
-      {error && (
+      {sessionExpired && (
+        <p role="alert" className="rounded-md bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          {sessionExpiredMessage} <a className="font-medium underline" href="/login">Sign in</a>
+        </p>
+      )}
+      {error && !sessionExpired && (
         <div role="alert" className="rounded-md bg-amber-50 px-4 py-3 text-sm text-amber-900">
           <p>Cannot reach update status: {error}</p>
           <p className="mt-1">Retrying automatically. During an update, tailBale may be restarting; the last known result is shown above.</p>
           <button type="button" className="mt-2 font-medium underline" onClick={() => { void refresh({ background: true }) }}>Retry now</button>
         </div>
       )}
-      {actionError && <p role="alert" className="text-sm text-red-800">{actionError}</p>}
+      {failedSubmission && !acceptedSubmission && <p role="alert" className="text-sm text-red-800">{failedSubmission.message}</p>}
     </div>
   )
 }

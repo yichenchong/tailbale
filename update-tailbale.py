@@ -16,6 +16,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "backend"))
@@ -34,6 +35,7 @@ from app.self_update import (
 
 LOG = logging.getLogger("tailbale.update")
 PIN_NAME = ".tailbale-image.env"
+RECOVERY_ATTEMPTS = 3
 PROBE = """import json, os, urllib.request
 base = 'http://127.0.0.1:' + os.environ.get('PORT', '8080')
 with urllib.request.urlopen(base + '/api/health', timeout=5) as response:
@@ -63,6 +65,7 @@ def pin_image(project: Path, image: str) -> None:
 def backup_database(source: Path, destination: Path) -> None:
     """SQLite's online backup includes committed WAL data; never copy live files."""
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fsync_directory_strict(destination.parent.parent)
     fd, name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
     os.close(fd)
     temporary = Path(name)
@@ -85,11 +88,26 @@ def backup_database(source: Path, destination: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
+class DockerCommandError(RuntimeError):
+    """Docker could not complete an operation; retry interrupted recovery."""
+
+
+class StateWriteError(RuntimeError):
+    """A journal transition failed; leave the last durable step recoverable."""
+
+
+class CandidateUnhealthy(RuntimeError):
+    """The container did not become healthy with the expected version."""
+
+
 class Compose:
     def __init__(self, project: Path):
         self.project = project
+        self.docker = ["docker"]
+        self.config: dict | None = None
+        self.deployment = ""
         self.prefix = [
-            "docker", "compose", "--project-directory", str(project),
+            "compose", "--project-directory", str(project),
             "--env-file", str(project / ".env"),
             "--env-file", str(project / PIN_NAME),
             "-f", str(project / "docker-compose.prod.yml"),
@@ -97,24 +115,37 @@ class Compose:
         ]
 
     def command(self, arguments: list[str], timeout: int = 60) -> str:
-        return self.run(self.prefix + arguments, timeout)
+        if self.config is None:
+            return self.run(self.docker + self.prefix + arguments, timeout)
+        frozen = [
+            "compose", "--project-directory", str(self.project),
+            "--project-name", self.config["name"], "--env-file", "/dev/null", "-f", "-",
+        ]
+        return self.run(self.docker + frozen + arguments, timeout, json.dumps(self.config))
 
     @staticmethod
-    def run(arguments: list[str], timeout: int) -> str:
+    def run(arguments: list[str], timeout: int, config: str | None = None) -> str:
         LOG.info("Running %s", " ".join(arguments))
         environment = os.environ.copy()
         # Compose gives shell variables priority over --env-file; the durable pin wins.
         environment.pop("TAILBALE_IMAGE", None)
-        result = subprocess.run(
-            arguments, text=True, capture_output=True, timeout=timeout,
-            check=False, env=environment,
-        )
+        if "--host" in arguments[:2]:
+            environment.pop("DOCKER_CONTEXT", None)
+            environment.pop("DOCKER_HOST", None)
+        environment["COMPOSE_REMOVE_ORPHANS"] = "false"
+        try:
+            result = subprocess.run(
+                arguments, text=True, capture_output=True, timeout=timeout,
+                check=False, env=environment, input=config,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise DockerCommandError("Docker command did not complete") from exc
         if result.returncode:
             LOG.error("Command failed (%s): %s", result.returncode, result.stderr)
-            raise RuntimeError("Docker command failed; see host logs")
+            raise DockerCommandError("Docker command failed; see host logs")
         return result.stdout
 
-    def data_directory(self) -> Path:
+    def freeze(self) -> Path:
         config = json.loads(self.command(["config", "--format", "json"]))
         service = config["services"]["tailbale"]
         if service.get("image") != read_pin(self.project) or service.get("build"):
@@ -125,7 +156,14 @@ class Compose:
         source = mounts[0].get("source", "")
         if not source or not Path(source).is_absolute():
             raise ValueError("The /data bind mount source must be absolute")
-        return Path(source).resolve()
+        data = Path(source).resolve()
+        mounts[0]["source"] = str(data)
+        image = service.pop("image")
+        self.deployment = sha256(json.dumps([self.docker, config], sort_keys=True).encode()).hexdigest()
+        service["image"] = image
+        # Compose's resolved output already escapes literal dollar signs for reuse.
+        self.config = config
+        return data
 
     def require_local_daemon(self) -> None:
         endpoint = self.run(
@@ -133,21 +171,42 @@ class Compose:
         ).strip()
         if not endpoint.startswith("unix:///"):
             raise ValueError("The updater requires a local Docker daemon and host data bind")
+        self.docker = ["docker", "--host", endpoint]
+        security = json.loads(self.run([*self.docker, "info", "--format", "{{json .SecurityOptions}}"], 10))
+        if any(option in {"name=userns", "name=rootless"} for option in (security or [])):
+            raise ValueError("Host updates do not support rootless Docker or Docker user namespace remapping")
 
-    def container(self) -> dict:
+    def container(self) -> dict | None:
         identifiers = self.command(["ps", "--all", "--quiet", "tailbale"]).split()
-        if len(identifiers) != 1:
-            raise RuntimeError("Expected exactly one tailbale container")
-        return json.loads(self.run(["docker", "inspect", identifiers[0]], 30))[0]
+        if not identifiers:
+            return None
+        inspected = json.loads(self.run([*self.docker, "inspect", *identifiers], 30))
+        services = [
+            item for item in inspected
+            if item["Config"]["Labels"].get("com.docker.compose.oneoff", "").lower() == "false"
+        ]
+        if len(services) > 1:
+            raise ValueError("Expected at most one Tailbale service container")
+        return services[0] if services else None
 
-    def running_image(self) -> str:
+    @staticmethod
+    def _has_data_bind(container: dict, data: Path) -> bool:
+        return any(
+            mount["Type"] == "bind" and mount["Destination"] == "/data"
+            and Path(mount["Source"]).resolve() == data
+            for mount in container["Mounts"]
+        )
+
+    def running_version(self, image: str, data: Path) -> str:
         container = self.container()
-        if not container["State"].get("Running"):
-            raise RuntimeError("The current tailbale container is not running")
-        return container["Config"]["Image"]
+        if container is None or not container["State"].get("Running"):
+            raise ValueError("The current Tailbale container is not running")
+        if container["Config"]["Image"] != image or not self._has_data_bind(container, data):
+            raise ValueError("The running Tailbale image or data bind does not match the Compose configuration")
+        return self.probe_version(container["Id"])
 
-    def probe_version(self) -> str:
-        response = json.loads(self.command(["exec", "-T", "tailbale", "python", "-c", PROBE], 20))
+    def probe_version(self, container_id: str) -> str:
+        response = json.loads(self.run([*self.docker, "exec", container_id, "python", "-c", PROBE], 20))
         version = response["version"]
         version_key(version)
         return version
@@ -155,25 +214,40 @@ class Compose:
     def pull(self, image: str) -> None:
         if not valid_image(image):
             raise ValueError("Invalid image")
-        self.run(["docker", "pull", image], 600)
+        self.run([*self.docker, "pull", image], 600)
 
-    def recreate(self) -> None:
-        self.command(["up", "-d", "--no-deps", "--no-build", "--pull", "never", "tailbale"], 180)
+    def recreate(self, image: str) -> None:
+        assert self.config is not None
+        # The digest is immutable; pull it only if Compose finds it missing.
+        # This also repairs a cache miss after an image prune or interruption.
+        self.config["services"]["tailbale"]["image"] = image
+        self.command([
+            "up", "-d", "--no-deps", "--no-build", "--pull", "missing",
+            "--remove-orphans=false", "tailbale",
+        ], 180)
 
-    def wait_healthy(self, image: str, version: str) -> None:
+    def wait_healthy(self, image: str, version: str, data: Path) -> None:
         deadline = time.monotonic() + 120
+        docker_error = None
+        expected = version_key(version)
         while time.monotonic() < deadline:
             try:
                 container = self.container()
-                if (container["Config"]["Image"] == image
-                        and container["State"].get("Running")
-                        and container["State"].get("Health", {}).get("Status") == "healthy"
-                        and version_key(self.probe_version()) == version_key(version)):
-                    return
-            except (RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
-                LOG.exception("Waiting for the candidate's health and version checks")
+                if container is not None and container["Config"]["Image"] == image:
+                    if not self._has_data_bind(container, data):
+                        raise ValueError("The candidate is not using the backed-up database mount")
+                    if (container["State"].get("Running")
+                            and container["State"].get("Health", {}).get("Status") == "healthy"
+                            and version_key(self.probe_version(container["Id"])) == expected):
+                        return
+                docker_error = None
+            except DockerCommandError as exc:
+                docker_error = exc
+                LOG.warning("Docker unavailable while checking the candidate: %s", exc)
             time.sleep(2)
-        raise TimeoutError("The candidate did not pass health and version checks")
+        if docker_error is not None:
+            raise docker_error
+        raise CandidateUnhealthy("The candidate did not pass health and version checks")
 
 
 class Updater:
@@ -183,19 +257,18 @@ class Updater:
         self.directory = directory
         self.state: dict = {}
 
-    def phase(self, phase: str, message: str) -> None:
-        self.state.update(phase=phase, message=message)
-        write_state(self.directory, self.state)
-        LOG.info("Update %s: %s", self.state.get("id"), message)
+    def phase(self, phase: str, message: str, **fields: object) -> None:
+        state = self.state | fields | {"phase": phase, "message": message}
+        try:
+            write_state(self.directory, state)
+        except OSError as exc:
+            raise StateWriteError("Could not save update progress") from exc
+        self.state = state
+        LOG.info("Update %s: %s", state.get("id"), message)
 
-    def rollback(self) -> None:
-        self.phase("rolling_back", "Restoring the previous compatible application image.")
-        pin_image(self.project, self.state["prior_image"])
-        self.compose.recreate()
-        self.compose.wait_healthy(self.state["prior_image"], self.state["from_version"])
-        self.phase("rolled_back", "Update failed; the previous application image is healthy. Database backup retained.")
-
-    def recovery_fields(self) -> None:
+    def recovery_fields(self, candidate: str) -> None:
+        if self.state.get("deployment") != self.compose.deployment:
+            raise ValueError("The Compose configuration changed since the update began")
         if not valid_image(self.state.get("prior_image", "")):
             raise ValueError("Recovery state has no valid prior image")
         version_key(self.state["from_version"])
@@ -206,13 +279,66 @@ class Updater:
                    and version_key(self.state["from_version"])[0] == version_key(self.state["version"])[0])
         if self.state.get("rollback_allowed") is not allowed:
             raise ValueError("Recovery rollback policy is inconsistent")
+        if read_pin(self.project) not in {candidate, self.state["prior_image"]}:
+            raise ValueError("The pin changed outside the updater")
+
+    def _fail_recovery(self) -> None:
+        self.phase(
+            "failed",
+            "Update failed; manual recovery required. Inspect host updater logs. "
+            "The database backup and recovery details are retained. No database was restored.",
+        )
+
+    def _recover(self, candidate: str) -> None:
+        phase = self.state["phase"]
+        rolling_back = phase == "rolling_back"
+        try:
+            self.recovery_fields(candidate)
+            if rolling_back and not self.state["rollback_allowed"]:
+                raise ValueError("Rollback is not compatible")
+        except (OSError, ValueError, KeyError):
+            LOG.exception("Cannot establish a safe update recovery target")
+            self._fail_recovery()
+            return
+
+        image = self.state["prior_image"] if rolling_back else candidate
+        version = self.state["from_version"] if rolling_back else self.state["version"]
+        try:
+            pin_image(self.project, image)
+            self.compose.recreate(image)
+            self.compose.wait_healthy(image, version, self.directory.parent)
+        except (OSError, DockerCommandError):
+            LOG.exception("Update recovery did not complete")
+            attempts = self.state["recovery_attempts"] + 1
+            if attempts < RECOVERY_ATTEMPTS:
+                self.phase(
+                    phase, "The host could not complete this step. Retrying shortly.",
+                    recovery_attempts=attempts,
+                )
+                return
+        except (CandidateUnhealthy, ValueError, KeyError):
+            LOG.exception("Candidate health or version verification failed")
+        else:
+            if rolling_back:
+                self.phase("rolled_back", "Update failed; the previous application image is healthy. Database backup retained.")
+            else:
+                self.phase("succeeded", "Update completed; application health and version verified. Database backup retained.")
+            return
+
+        if not rolling_back and self.state["rollback_allowed"]:
+            self.phase(
+                "rolling_back", "Restoring the previous compatible application image.",
+                recovery_attempts=0,
+            )
+            self._recover(candidate)
+        else:
+            self._fail_recovery()
 
     def process(self) -> None:
         state = read_state(self.directory)
         if not state or state.get("phase") not in ACTIVE_PHASES:
             return
         self.state = state
-        can_rollback = False
         try:
             if not re.fullmatch(r"[0-9a-f]{32}", self.state["id"]):
                 raise ValueError("Invalid update job identifier")
@@ -220,66 +346,52 @@ class Updater:
             if not valid_image(image):
                 raise ValueError("Invalid requested digest")
             version_key(self.state["version"])
-            phase = self.state["phase"]
-            if phase in {"switching", "rolling_back"}:
-                self.recovery_fields()
-                if read_pin(self.project) not in {image, self.state["prior_image"]}:
-                    raise ValueError("The pin changed outside the updater")
-                if phase == "rolling_back":
-                    if not self.state["rollback_allowed"]:
-                        raise ValueError("Rollback is not compatible")
-                    self.rollback()
-                    return
-                # The candidate was validated before the durable switching marker.
-                can_rollback = self.state["rollback_allowed"]
-                pin_image(self.project, image)
-                self.compose.recreate()
+        except (KeyError, TypeError, ValueError):
+            LOG.exception("Invalid host update job")
+            if state["phase"] in {"switching", "rolling_back"}:
+                self._fail_recovery()
             else:
-                prior = read_pin(self.project)
-                if self.compose.running_image() != prior:
-                    raise ValueError("The running image does not match the image pin")
-                current_version = self.compose.probe_version()
-                if version_key(current_version) != version_key(self.state["from_version"]):
-                    raise ValueError("The running version changed after the request")
-                release = fetch_release()
-                if (release is None or release.version != self.state["version"]
-                        or release.digest != self.state["digest"]
-                        or release.image != image
-                        or version_key(release.version) <= version_key(current_version)):
-                    raise ValueError("The queued release is not the latest official upgrade")
-                self.phase("pulling", "Pulling the official immutable release image.")
-                self.compose.pull(image)
-                self.phase("backing_up", "Saving an online SQLite backup before switching images.")
-                backup = self.directory / "backups" / (self.state["id"] + ".db")
-                backup_database(self.directory.parent / "db" / "tailbale.db", backup)
-                self.state.update(
-                    prior_image=prior, backup_path=str(backup), rollback_safe=release.rollback_safe,
-                    rollback_allowed=(release.rollback_safe is True
-                                      and version_key(current_version)[0] == version_key(release.version)[0]),
-                )
-                self.phase("switching", "Switching to the release image and checking application health.")
-                can_rollback = self.state["rollback_allowed"]
-                pin_image(self.project, image)
-                self.compose.recreate()
-            self.compose.wait_healthy(image, self.state["version"])
-            self.phase("succeeded", "Update completed; application health and version verified. Database backup retained.")
-        except Exception:
-            LOG.exception("Host update failed")
-            if self.state.get("phase") == "switching" and can_rollback:
-                try:
-                    self.recovery_fields()
-                    self.rollback()
-                    return
-                except Exception:
-                    LOG.exception("Compatible image rollback failed")
-            if self.state.get("phase") in {"switching", "rolling_back"}:
-                self.phase(
-                    "failed",
-                    "Update failed; manual recovery required. Inspect host updater logs. "
-                    "The database backup and recovery details are retained. No database was restored.",
-                )
-            else:
+                self.phase("failed", "The update request is invalid. No container was changed.")
+            return
+
+        if state["phase"] not in {"switching", "rolling_back"}:
+            try:
+                self._prepare(image)
+            except StateWriteError:
+                raise
+            except Exception:
+                LOG.exception("Host update stopped before switching images")
                 self.phase("failed", "Update stopped before switching images. Inspect host updater logs.")
+                return
+        self._recover(image)
+
+    def _prepare(self, image: str) -> None:
+        data = self.directory.parent
+        fsync_directory_strict(data)
+        prior = read_pin(self.project)
+        current_version = self.compose.running_version(prior, data)
+        if current_version != self.state["from_version"]:
+            raise ValueError("The running version changed after the request")
+        release = fetch_release()
+        if (release is None or release.version != self.state["version"]
+                or release.digest != self.state["digest"] or release.image != image
+                or version_key(release.version) <= version_key(current_version)):
+            raise ValueError("The queued release is not the latest official upgrade")
+        self.phase("pulling", "Pulling the official immutable release image.")
+        self.compose.pull(image)
+        self.phase("backing_up", "Saving an online SQLite backup before switching images.")
+        backup = self.directory / "backups" / (self.state["id"] + ".db")
+        backup_database(data / "db" / "tailbale.db", backup)
+        if read_pin(self.project) != prior or self.compose.running_version(prior, data) != current_version:
+            raise ValueError("The running deployment changed during the backup")
+        self.phase(
+            "switching", "Switching to the release image and checking application health.",
+            deployment=self.compose.deployment, prior_image=prior, backup_path=str(backup),
+            rollback_safe=release.rollback_safe,
+            rollback_allowed=(release.rollback_safe is True
+                              and version_key(current_version)[0] == version_key(release.version)[0]),
+            recovery_attempts=0,
+        )
 
 
 @contextmanager
@@ -340,7 +452,7 @@ def main() -> int:
             return 0
         compose = Compose(project)
         compose.require_local_daemon()
-        directory = compose.data_directory() / "updates"
+        directory = compose.freeze() / "updates"
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with queue_lock(directory), heartbeat(directory):
             Updater(project, compose, directory).process()

@@ -3,10 +3,12 @@ import { get, getSafe, post } from "./core"
 export type UpdatePhase = "queued" | "pulling" | "backing_up" | "switching" | "rolling_back" | "succeeded" | "rolled_back" | "failed"
 
 export interface UpdateJob {
+  id: string
   version: string
   phase: UpdatePhase
   message: string
   updated_at: number
+  recovery_required: boolean
 }
 
 export interface UpdateStatus {
@@ -21,8 +23,18 @@ export interface UpdateRelease {
   url: string
 }
 
+async function withDeadline<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new Error("Update request timed out")), 15000)
+  try {
+    return await request(controller.signal)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export const updatesApi = {
-  status: () => getSafe<UpdateStatus>("/updates"),
-  release: () => get<UpdateRelease | null>("/updates/release"),
-  queue: (version: string) => post<UpdateJob>("/updates", { version }),
+  status: () => withDeadline((signal) => getSafe<UpdateStatus>("/updates", { signal })),
+  release: () => withDeadline((signal) => get<UpdateRelease | null>("/updates/release", { signal })),
+  queue: (version: string) => withDeadline((signal) => post<UpdateJob>("/updates", { version }, { signal })),
 }

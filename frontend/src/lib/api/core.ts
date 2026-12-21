@@ -80,23 +80,24 @@ async function request<T>(path: string, options?: RequestInit, config?: RequestC
   return res.json()
 }
 
-export function get<T>(path: string) {
-  return request<T>(path)
+export function get<T>(path: string, options?: Pick<RequestInit, "signal">) {
+  return request<T>(path, options)
 }
 
 // Non-redirecting GET: on 401 it throws `UnauthorizedError` rather than
 // sending the browser to /login — for background pollers that must never
 // trigger a navigation.
-export function getSafe<T>(path: string) {
-  return request<T>(path, undefined, { redirectOn401: false })
+export function getSafe<T>(path: string, options?: Pick<RequestInit, "signal">) {
+  return request<T>(path, options, { redirectOn401: false })
 }
 
 export function put<T>(path: string, body: unknown) {
   return request<T>(path, { method: "PUT", body: JSON.stringify(body) })
 }
 
-export function post<T>(path: string, body?: unknown) {
+export function post<T>(path: string, body?: unknown, options?: Pick<RequestInit, "signal">) {
   return request<T>(path, {
+    ...options,
     method: "POST",
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })

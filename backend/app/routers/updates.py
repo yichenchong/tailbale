@@ -1,6 +1,7 @@
 """Admin-only updater discovery and durable job submission."""
 
 import time
+from http.client import HTTPException as UpstreamHTTPError
 from typing import Literal
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ router = APIRouter(prefix="/api/updates", tags=["updates"], dependencies=[Depend
 
 
 class UpdateJob(BaseModel):
+    id: str
     version: str
     phase: Literal[
         "queued", "pulling", "backing_up", "switching", "rolling_back",
@@ -23,6 +25,7 @@ class UpdateJob(BaseModel):
     ]
     message: str
     updated_at: float
+    recovery_required: bool = False
 
 
 class UpdateStatus(BaseModel):
@@ -50,9 +53,13 @@ def _get_newer_release() -> self_update.Release | None:
         release = self_update.fetch_release()
         if release is not None and self_update.version_key(release.version) > current:
             return release
-    except (OSError, ValueError) as exc:
+    except (OSError, UpstreamHTTPError, ValueError) as exc:
         raise HTTPException(502, "Could not check the official Tailbale release") from exc
     return None
+
+
+def _recovery_required(job: dict) -> bool:
+    return job["phase"] == "failed" and bool(job.get("prior_image"))
 
 
 @router.get("", response_model=UpdateStatus)
@@ -63,7 +70,8 @@ def update_status() -> UpdateStatus:
         enabled=settings.self_update_enabled,
         helper_online=settings.self_update_enabled and self_update.helper_online(directory),
         current_version=__version__,
-        job=UpdateJob.model_validate(job) if job is not None else None,
+        job=UpdateJob.model_validate(job | {"recovery_required": _recovery_required(job)})
+        if job is not None else None,
     )
 
 
@@ -88,8 +96,11 @@ def queue_update(body: UpdateRequest, request: Request) -> UpdateJob:
     try:
         with self_update.queue_lock(directory):
             previous_job = self_update.read_state(directory)
-            if previous_job is not None and previous_job["phase"] in self_update.ACTIVE_PHASES:
-                raise HTTPException(409, "A Tailbale update is already in progress")
+            if previous_job is not None:
+                if previous_job["phase"] in self_update.ACTIVE_PHASES:
+                    raise HTTPException(409, "A Tailbale update is already in progress")
+                if _recovery_required(previous_job):
+                    raise HTTPException(409, "Resolve the previous update on the Docker host before trying again")
             job = {
                 "id": uuid4().hex,
                 "from_version": __version__,

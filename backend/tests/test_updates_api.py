@@ -1,4 +1,5 @@
 import json
+from http.client import IncompleteRead
 from io import BytesIO
 from urllib.error import URLError
 
@@ -65,6 +66,31 @@ def test_release_check_hides_older_release_and_reports_network_error(client, upd
 
     monkeypatch.setattr(self_update, "fetch_release", unavailable)
     assert client.get("/api/updates/release").status_code == 502
+
+
+def test_failed_switch_preserves_recovery_record(client, update_dir):
+    self_update.touch_heartbeat(update_dir)
+    assert client.post("/api/updates", json={"version": RELEASE.version}).status_code == 202
+    state = self_update.read_state(update_dir)
+    self_update.write_state(update_dir, state | {
+        "phase": "failed", "prior_image": RELEASE.image, "backup_path": "/data/updates/backups/record.db",
+    })
+    recovery = self_update.read_state(update_dir)
+    assert client.get("/api/updates").json()["job"]["recovery_required"] is True
+    assert client.post("/api/updates", json={"version": RELEASE.version}).status_code == 409
+    assert self_update.read_state(update_dir) == recovery
+
+
+def test_incomplete_download_does_not_queue_an_update(client, update_dir, monkeypatch):
+    self_update.touch_heartbeat(update_dir)
+
+    def interrupted():
+        raise IncompleteRead(b'{')
+
+    monkeypatch.setattr(self_update, "fetch_release", interrupted)
+    assert client.get("/api/updates/release").status_code == 502
+    assert client.post("/api/updates", json={"version": RELEASE.version}).status_code == 502
+    assert self_update.read_state(update_dir) is None
 
 
 @pytest.mark.parametrize("overrides", [{"version": "1.2.3-rc"}, {"digest": "latest"}, {"rollback_safe": "true"}])

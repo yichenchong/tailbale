@@ -53,11 +53,13 @@ def update(tmp_path, monkeypatch):
         interrupt = False
         fail_pull = False
         fail_rollback = False
+        docker_unavailable = False
+        deployment = "original deployment"
 
-        def running_image(self):
-            return self.image
-
-        def probe_version(self):
+        def running_version(self, image, data):
+            assert data == directory.parent
+            if self.image != image:
+                raise ValueError("running image changed")
             return self.version
 
         def pull(self, image):
@@ -66,8 +68,10 @@ def update(tmp_path, monkeypatch):
             if self.fail_pull:
                 raise RuntimeError("private subprocess stderr must never reach state")
 
-        def recreate(self):
-            image = helper.read_pin(project)
+        def recreate(self, image):
+            assert image == helper.read_pin(project)
+            if self.docker_unavailable:
+                raise helper.DockerCommandError("Docker temporarily unavailable")
             events.append(("recreate", image))
             assert Path(store["state"]["backup_path"]).is_file()
             assert store["state"]["prior_image"] == OLD
@@ -75,10 +79,11 @@ def update(tmp_path, monkeypatch):
             if self.interrupt:
                 raise KeyboardInterrupt("simulated power loss")
 
-        def wait_healthy(self, image, version):
+        def wait_healthy(self, image, version, data):
+            assert data == directory.parent
             events.append(("healthy", image, version))
             if (self.fail_candidate and image == NEW) or (self.fail_rollback and image == OLD):
-                raise TimeoutError("unhealthy")
+                raise helper.CandidateUnhealthy("unhealthy")
 
     compose = FakeCompose()
     return SimpleNamespace(
@@ -191,7 +196,7 @@ def test_interrupted_rollback_resumes_previous_image(update):
     update.compose.interrupt = False
     update.events.clear()
     update.run()
-    assert update.events == ["rolling_back", ("recreate", OLD), ("healthy", OLD, "1.1.0"), "rolled_back"]
+    assert update.events == [("recreate", OLD), ("healthy", OLD, "1.1.0"), "rolled_back"]
     assert helper.read_pin(update.project) == OLD
 
 
@@ -219,18 +224,38 @@ def test_failed_rollback_retains_both_image_and_backup_recovery_details(update):
     assert Path(state["backup_path"]).is_file()
 
 
-def test_compose_uses_fixed_files_and_only_recreates_tailbale(tmp_path, monkeypatch):
+def test_compose_snapshots_data_and_only_recreates_tailbale(tmp_path, monkeypatch):
+    helper.pin_image(tmp_path, OLD)
     compose = helper.Compose(tmp_path)
     commands = []
-    monkeypatch.setattr(compose, "run", lambda command, timeout: commands.append((command, timeout)) or "")
-    compose.recreate()
-    assert commands == [([
+    source = {
+        "name": "original", "services": {"tailbale": {
+            "image": OLD, "environment": {"VALUE": "$$literal"},
+            "volumes": [{"type": "bind", "source": str(tmp_path), "target": "/data"}],
+        }},
+    }
+
+    def run(command, timeout, config=None):
+        commands.append((command, timeout, config))
+        return json.dumps(source) if config is None else ""
+
+    monkeypatch.setattr(compose, "run", run)
+    assert compose.freeze() == tmp_path
+    source["name"] = "changed"
+    source["services"]["tailbale"]["volumes"][0]["source"] = "/wrong-data"
+    compose.recreate(NEW)
+    command, timeout, config = commands[-1]
+    assert timeout == 180
+    assert command == [
         "docker", "compose", "--project-directory", str(tmp_path),
-        "--env-file", str(tmp_path / ".env"), "--env-file", str(tmp_path / helper.PIN_NAME),
-        "-f", str(tmp_path / "docker-compose.prod.yml"),
-        "-f", str(tmp_path / "docker-compose.update.yml"),
-        "up", "-d", "--no-deps", "--no-build", "--pull", "never", "tailbale",
-    ], 180)]
+        "--project-name", "original", "--env-file", "/dev/null", "-f", "-",
+        "up", "-d", "--no-deps", "--no-build", "--pull", "missing",
+        "--remove-orphans=false", "tailbale",
+    ]
+    service = json.loads(config)["services"]["tailbale"]
+    assert service["image"] == NEW
+    assert service["volumes"][0]["source"] == str(tmp_path)
+    assert service["environment"]["VALUE"] == "$$literal"
 
 
 @pytest.mark.parametrize("mount", [
@@ -244,17 +269,17 @@ def test_compose_refuses_non_absolute_data_bind(tmp_path, monkeypatch, mount):
     config = {"services": {"tailbale": {"image": OLD, "volumes": [mount]}}}
     monkeypatch.setattr(compose, "command", lambda arguments: json.dumps(config))
     with pytest.raises(ValueError):
-        compose.data_directory()
+        compose.freeze()
 
 
 def test_compose_derives_data_source_from_resolved_configuration(tmp_path, monkeypatch):
     helper.pin_image(tmp_path, OLD)
     compose = helper.Compose(tmp_path)
-    config = {"services": {"tailbale": {"image": OLD, "volumes": [
+    config = {"name": "project", "services": {"tailbale": {"image": OLD, "volumes": [
         {"type": "bind", "source": str(tmp_path / "host-data"), "target": "/data"},
     ]}}}
     monkeypatch.setattr(compose, "command", lambda arguments: json.dumps(config))
-    assert compose.data_directory() == tmp_path / "host-data"
+    assert compose.freeze() == tmp_path / "host-data"
 
 
 def test_compose_ignores_shell_image_override(tmp_path, monkeypatch):
@@ -302,13 +327,15 @@ def test_health_gate_requires_exact_image_version_and_running_state(
     monkeypatch.setattr(compose, "container", lambda: {
         "Config": {"Image": image},
         "State": {"Running": running, "Health": {"Status": "healthy"}},
+        "Id": "service",
+        "Mounts": [{"Source": str(tmp_path), "Destination": "/data", "Type": "bind"}],
     })
-    monkeypatch.setattr(compose, "probe_version", lambda: reported_version)
+    monkeypatch.setattr(compose, "probe_version", lambda _id: reported_version)
     ticks = iter([0, 0, 121])
     monkeypatch.setattr(helper.time, "monotonic", lambda: next(ticks))
     monkeypatch.setattr(helper.time, "sleep", lambda _seconds: None)
-    with pytest.raises(TimeoutError):
-        compose.wait_healthy(NEW, "1.2.0")
+    with pytest.raises(helper.CandidateUnhealthy):
+        compose.wait_healthy(NEW, "1.2.0", tmp_path)
 
 
 def test_health_gate_accepts_exact_healthy_candidate(tmp_path, monkeypatch):
@@ -316,11 +343,13 @@ def test_health_gate_accepts_exact_healthy_candidate(tmp_path, monkeypatch):
     monkeypatch.setattr(compose, "container", lambda: {
         "Config": {"Image": NEW},
         "State": {"Running": True, "Health": {"Status": "healthy"}},
+        "Id": "service",
+        "Mounts": [{"Source": str(tmp_path), "Destination": "/data", "Type": "bind"}],
     })
-    monkeypatch.setattr(compose, "probe_version", lambda: "1.2.0")
+    monkeypatch.setattr(compose, "probe_version", lambda _id: "1.2.0")
     ticks = iter([0, 0])
     monkeypatch.setattr(helper.time, "monotonic", lambda: next(ticks))
-    compose.wait_healthy(NEW, "1.2.0")
+    compose.wait_healthy(NEW, "1.2.0", tmp_path)
 
 
 def test_recovery_missing_backup_never_changes_pin_or_recreates(update):
@@ -333,6 +362,95 @@ def test_recovery_missing_backup_never_changes_pin_or_recreates(update):
     update.run()
     assert update.events == ["failed"]
     assert helper.read_pin(update.project) == NEW
+
+
+def test_recovery_refuses_changed_compose_deployment(update):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    update.compose.deployment = "changed deployment"
+    update.events.clear()
+    update.run()
+    assert update.events == ["failed"]
+
+
+def test_interrupted_rollback_retries_transient_docker_failure(update):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    update.state["state"]["phase"] = "rolling_back"
+    update.compose.interrupt = False
+    update.compose.docker_unavailable = True
+    update.run()
+    assert update.state["state"]["phase"] == "rolling_back"
+    assert update.state["state"]["recovery_attempts"] == 1
+    assert helper.read_pin(update.project) == OLD
+    update.compose.docker_unavailable = False
+    update.run()
+    assert update.state["state"]["phase"] == "rolled_back"
+    assert update.events.count("backup") == 1
+
+
+def test_status_write_failure_does_not_turn_success_into_rollback(update, monkeypatch):
+    write_state = helper.write_state
+
+    def fail_completion(directory, state):
+        if state["phase"] == "succeeded":
+            raise OSError("no space left")
+        write_state(directory, state)
+
+    monkeypatch.setattr(helper, "write_state", fail_completion)
+    with pytest.raises(helper.StateWriteError):
+        update.run()
+    assert update.state["state"]["phase"] == "switching"
+    assert update.compose.image == NEW
+    assert "rolling_back" not in update.events
+    monkeypatch.setattr(helper, "write_state", write_state)
+    update.run()
+    assert update.state["state"]["phase"] == "succeeded"
+    assert update.events.count("backup") == 1
+
+
+def test_queue_directory_sync_failure_prevents_rollout(update, monkeypatch):
+    sync = helper.fsync_directory_strict
+
+    def fail_data_sync(directory):
+        if directory == update.directory.parent:
+            raise OSError("cannot commit queue entry")
+        sync(directory)
+
+    monkeypatch.setattr(helper, "fsync_directory_strict", fail_data_sync)
+    update.run()
+    assert update.events == ["failed"]
+    assert helper.read_pin(update.project) == OLD
+
+
+def test_running_version_ignores_oneoff_and_probes_inspected_service(tmp_path, monkeypatch):
+    compose = helper.Compose(tmp_path)
+    service = {
+        "Id": "running",
+        "Config": {"Image": OLD, "Labels": {"com.docker.compose.oneoff": "False"}},
+        "State": {"Running": True},
+        "Mounts": [{"Source": str(tmp_path), "Destination": "/data", "Type": "bind"}],
+    }
+    oneoff = {"Id": "oneoff", "Config": {"Labels": {"com.docker.compose.oneoff": "True"}}}
+    monkeypatch.setattr(compose, "command", lambda *_args: "running\noneoff")
+    monkeypatch.setattr(compose, "run", lambda *_args: json.dumps([oneoff, service]))
+    checked = []
+    monkeypatch.setattr(compose, "probe_version", lambda container_id: checked.append(container_id) or "1.1.0")
+    assert compose.running_version(OLD, tmp_path) == "1.1.0"
+    assert checked == ["running"]
+    with pytest.raises(ValueError, match="data bind"):
+        compose.running_version(OLD, tmp_path / "other")
+
+
+@pytest.mark.parametrize("security", ["name=rootless", "name=userns"])
+def test_updater_refuses_remapped_docker_daemons(tmp_path, monkeypatch, security):
+    compose = helper.Compose(tmp_path)
+    outputs = iter(["unix:///var/run/docker.sock", json.dumps([security])])
+    monkeypatch.setattr(compose, "run", lambda *_args: next(outputs))
+    with pytest.raises(ValueError, match="namespace remapping"):
+        compose.require_local_daemon()
 
 
 def test_init_pins_without_docker_and_never_replaces_existing_pin(tmp_path, monkeypatch):
