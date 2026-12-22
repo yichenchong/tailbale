@@ -28,6 +28,7 @@ from app.self_update import (
     fetch_release,
     queue_lock,
     read_state,
+    requires_recovery,
     touch_heartbeat,
     valid_image,
     version_key,
@@ -40,7 +41,7 @@ HOST_STATE_DIR = ".tailbale-update"
 ACTIVE_QUEUE_NAME = "active-queue"
 RECOVERY_ATTEMPTS = 3
 PROBE = """import json, os, urllib.request
-base = 'http://127.0.0.1:' + os.environ.get('PORT', '8080')
+base = 'http://localhost:' + os.environ.get('PORT', '8080')
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 with opener.open(base + '/api/health', timeout=5) as response:
     health = json.load(response)
@@ -64,6 +65,11 @@ def pin_image(project: Path, image: str) -> None:
         raise ValueError("Refusing an unofficial or mutable image")
     atomic_write_text(project / PIN_NAME, "TAILBALE_IMAGE=" + image + "\n", fsync_dir=False)
     fsync_directory_strict(project)
+
+
+def database_identity(data: Path) -> list[int]:
+    info = (data / "db" / "tailbale.db").stat()
+    return [info.st_dev, info.st_ino]
 
 
 def backup_database(source: Path, destination: Path) -> None:
@@ -112,6 +118,7 @@ class Compose:
         self.project = project
         self.docker = ["docker"]
         self.config: dict | None = None
+        self.compatibility: list[str] = []
         self.deployment = ""
         self.prefix = [
             "compose", "--project-directory", str(project),
@@ -121,11 +128,12 @@ class Compose:
             "-f", str(project / "docker-compose.update.yml"),
         ]
 
-    def command(self, arguments: list[str], timeout: int = 60) -> str:
+    def command(self, arguments: list[str], timeout: int = 60, *, overlay: str | None = None) -> str:
         if self.config is None:
-            return self.run(self.docker + self.prefix + arguments, timeout)
+            files = [*self.prefix, "-f", "-"] if overlay is not None else self.prefix
+            return self.run(self.docker + files + arguments, timeout, overlay)
         frozen = [
-            "compose", "--project-directory", str(self.project),
+            "compose", *self.compatibility, "--project-directory", str(self.project),
             "--project-name", self.config["name"], "--env-file", "/dev/null", "-f", "-",
         ]
         return self.run(self.docker + frozen + arguments, timeout, json.dumps(self.config, ensure_ascii=False))
@@ -165,7 +173,12 @@ class Compose:
         return stdout
 
     def freeze(self) -> Path:
-        config = json.loads(self.command(["config", "--format", "json"]))
+        # Interpolate this metadata with the original project, then remove it.
+        # Older supported Compose versions do not have config --environment.
+        config = json.loads(self.command(
+            ["config", "--format", "json"],
+            overlay='x-tailbale-compatibility: "${COMPOSE_COMPATIBILITY-}"\n',
+        ))
         service = config["services"]["tailbale"]
         if service.get("image") != read_pin(self.project) or service.get("build"):
             raise ValueError("Compose must use the pinned image without a build")
@@ -179,8 +192,11 @@ class Compose:
         data = Path(source).resolve()
         if Path(source) != data:
             raise ValueError("Set HOST_DATA_DIR to the canonical directory, not a symlink")
+        compatibility = config.pop("x-tailbale-compatibility", "").strip().lower()
+        self.compatibility = ["--compatibility"] if compatibility in {"true", "t", "1", "y"} else []
         image = service.pop("image")
-        self.deployment = sha256(json.dumps([self.docker, config], sort_keys=True).encode()).hexdigest()
+        snapshot = [self.docker, self.compatibility, config]
+        self.deployment = sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
         service["image"] = image
         self.config = config
         return data
@@ -290,14 +306,17 @@ class Compose:
         if container["Config"]["Image"] != image or not self._has_data_bind(container, data):
             raise ValueError("The running Tailbale image or data bind does not match the Compose configuration")
         self._require_matching_config(container, image)
-        local = (data / "db" / "tailbale.db").stat()
+        self._require_live_database(container["Id"], data)
+        return self.probe_version(container["Id"])
+
+    def _require_live_database(self, container_id: str, data: Path) -> None:
+        device, inode = database_identity(data)
         mounted = self.run([
-            *self.docker, "exec", container["Id"], "python", "-c",
+            *self.docker, "exec", container_id, "python", "-c",
             "import os; s = os.stat('/data/db/tailbale.db'); print(s.st_dev, s.st_ino)",
         ], 20).strip()
-        if mounted != f"{local.st_dev} {local.st_ino}":
+        if mounted != f"{device} {inode}":
             raise ValueError("The live database does not match the host backup source")
-        return self.probe_version(container["Id"])
 
     def probe_version(self, container_id: str) -> str:
         response = json.loads(self.run([*self.docker, "exec", container_id, "python", "-c", PROBE], 20))
@@ -335,6 +354,7 @@ class Compose:
                     if (container["State"].get("Running")
                             and container["State"].get("Health", {}).get("Status") == "healthy"
                             and version_key(self.probe_version(container["Id"])) == expected):
+                        self._require_live_database(container["Id"], data)
                         return
                 docker_error = None
             except DockerCommandError as exc:
@@ -371,12 +391,31 @@ class Updater:
         expected = self.directory / "backups" / (self.state["id"] + ".db")
         if self.state.get("backup_path") != str(expected) or not expected.is_file():
             raise ValueError("Recovery database backup is missing")
+        self.require_database_identity()
         allowed = (self.state.get("rollback_safe") is True
                    and version_key(self.state["from_version"])[0] == version_key(self.state["version"])[0])
         if self.state.get("rollback_allowed") is not allowed:
             raise ValueError("Recovery rollback policy is inconsistent")
         if read_pin(self.project) not in {candidate, self.state["prior_image"]}:
             raise ValueError("The pin changed outside the updater")
+
+    def require_database_identity(self) -> None:
+        if self.state.get("database_identity") != database_identity(self.directory.parent):
+            raise ValueError("The live database no longer matches the recovery backup source")
+
+    def acknowledge_recovery(self) -> None:
+        self.state = read_state(self.directory) or {}
+        if not self.state or not requires_recovery(self.state):
+            raise ValueError("There is no failed update requiring manual recovery")
+        prior = self.state["prior_image"]
+        if read_pin(self.project) != prior or (
+            self.compose.running_version(prior, self.directory.parent) != self.state["from_version"]
+        ):
+            raise ValueError("Restore the prior release and verify its health before acknowledging recovery")
+        self.phase(
+            "failed", "Manual recovery confirmed; the previous application image is healthy.",
+            recovery_acknowledged=True,
+        )
 
     def _fail_recovery(self) -> None:
         self.phase(
@@ -418,6 +457,7 @@ class Updater:
             pin_image(self.project, image)
             self.compose.recreate(image)
             self.compose.wait_healthy(image, version, self.directory.parent)
+            self.require_database_identity()
         except (OSError, DockerCommandError):
             LOG.exception("Update recovery did not complete")
             attempts = self.state["recovery_attempts"] + 1
@@ -483,6 +523,7 @@ class Updater:
         data = self.directory.parent
         fsync_directory_strict(data)
         prior = read_pin(self.project)
+        identity = database_identity(data)
         current_version = self.compose.running_version(prior, data)
         if current_version != self.state["from_version"]:
             raise ValueError("The running version changed after the request")
@@ -493,22 +534,19 @@ class Updater:
             raise ValueError("The queued release is not the latest official upgrade")
         self.phase("pulling", "Pulling the official immutable release image.")
         self.compose.pull(image)
-        if self.compose.running_version(prior, data) != current_version:
-            raise ValueError("The running deployment changed during the pull")
+        if self.compose.running_version(prior, data) != current_version or database_identity(data) != identity:
+            raise ValueError("The running deployment or its database changed during the pull")
         self.phase("backing_up", "Saving an online SQLite backup before switching images.")
         backup = self.directory / "backups" / (self.state["id"] + ".db")
         backup_database(data / "db" / "tailbale.db", backup)
-        if read_pin(self.project) != prior or self.compose.running_version(prior, data) != current_version:
-            raise ValueError("The running deployment changed during the backup")
-        # Record the queue outside the data mount. A later .env change must
-        # not redirect recovery (or the next heartbeat) to a different queue.
-        host_state = self.project / HOST_STATE_DIR
-        fsync_directory_strict(self.project)
-        atomic_write_text(host_state / ACTIVE_QUEUE_NAME, json.dumps(str(self.directory)), fsync_dir=False)
-        fsync_directory_strict(host_state)
+        if (read_pin(self.project) != prior
+                or self.compose.running_version(prior, data) != current_version
+                or database_identity(data) != identity):
+            raise ValueError("The running deployment or its database changed during the backup")
         self.phase(
             "switching", "Switching to the release image and checking application health.",
             deployment=self.compose.deployment, prior_image=prior, backup_path=str(backup),
+            database_identity=identity,
             rollback_safe=release.rollback_safe,
             rollback_allowed=(release.rollback_safe is True
                               and version_key(current_version)[0] == version_key(release.version)[0]),
@@ -537,7 +575,7 @@ def heartbeat(directory: Path) -> Iterator[None]:
         thread.join(timeout=1)
 
 
-def run_queue(project: Path, compose: Compose) -> None:
+def run_queue(project: Path, compose: Compose, *, acknowledge_recovery: bool = False) -> None:
     host_state = project / HOST_STATE_DIR
     marker = host_state / ACTIVE_QUEUE_NAME
     with queue_lock(host_state):
@@ -546,25 +584,42 @@ def run_queue(project: Path, compose: Compose) -> None:
         except FileNotFoundError:
             recorded = None
         configured = compose.freeze()
-        directory = recorded if recorded is not None else configured / "updates"
-        if recorded is not None and not directory.is_dir():
+        directory = configured / "updates"
+        if recorded is not None and not recorded.is_dir():
             raise ValueError("The previous update queue is unavailable; inspect the host recovery record")
-        with queue_lock(directory), heartbeat(directory):
-            Updater(project, compose, directory).process(configured)
-            job = read_state(directory)
-            if job and (job["phase"] in ACTIVE_PHASES
-                        or (job["phase"] == "failed" and job.get("prior_image"))):
-                return
-            if marker.exists():
-                fsync_directory_strict(directory)
-                marker.unlink()
-                fsync_directory_strict(host_state)
+        if acknowledge_recovery:
+            if recorded != directory:
+                raise ValueError("Restore the original Compose data path before acknowledging recovery")
+            with queue_lock(directory):
+                Updater(project, compose, directory).acknowledge_recovery()
+            return
+
+        if recorded is not None and recorded != directory:
+            with queue_lock(recorded):
+                (recorded / "heartbeat").unlink(missing_ok=True)
+                fsync_directory_strict(recorded)
+                Updater(project, compose, recorded).process(configured)
+                job = read_state(recorded)
+                if job and (job["phase"] in ACTIVE_PHASES or requires_recovery(job)):
+                    return
+
+        with queue_lock(directory):
+            # Remember the queue before any API can see a live heartbeat.
+            fsync_directory_strict(project)
+            if recorded != directory:
+                fsync_directory_strict(directory.parent)
+                atomic_write_text(marker, json.dumps(str(directory)), fsync_dir=False)
+            fsync_directory_strict(host_state)
+            with heartbeat(directory):
+                Updater(project, compose, directory).process(configured)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-dir", required=True, type=Path)
-    parser.add_argument("--init", action="store_true", help="Pin the latest official release without deploying it")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--init", action="store_true", help="Pin the latest official release without deploying it")
+    mode.add_argument("--acknowledge-recovery", action="store_true", help="Verify and record completed manual recovery")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     project = args.project_dir.resolve()
@@ -598,11 +653,11 @@ def main() -> int:
             return 0
         compose = Compose(project)
         compose.require_local_daemon()
-        run_queue(project, compose)
+        run_queue(project, compose, acknowledge_recovery=args.acknowledge_recovery)
         return 0
     except BlockingIOError:
         LOG.info("Another updater or request is holding the queue lock")
-        return 0
+        return 1 if args.acknowledge_recovery else 0
     except Exception:
         LOG.exception("Host updater could not run")
         return 1

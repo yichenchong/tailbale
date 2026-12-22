@@ -267,8 +267,10 @@ sudo systemctl enable --now tailbale-update.timer
 
 For a checkout elsewhere, adjust `WorkingDirectory` and `ExecStart` in the
 installed service. If the daemon uses a non-default Docker context, configure
-`DOCKER_CONTEXT` in a drop-in for `tailbale-update.service`. The helper checks
-the daemon itself and does not start Docker if it is stopped.
+`DOCKER_CONTEXT` in a drop-in for `tailbale-update.service`. If Docker is managed
+by a unit other than `docker.service`, set `DOCKER_SERVICE` to that unit in the
+drop-in. The timer only invokes the helper while the daemon service is active,
+even if the Docker socket is still listening during maintenance.
 The helper is installed on the host and is not upgraded by
 the in-app flow; refresh it and the unit files from a trusted checkout when
 upgrading updater tooling.
@@ -308,8 +310,14 @@ starting the recovered orchestrator. For a database restore:
      -f docker-compose.prod.yml -f docker-compose.update.yml \
      up -d --no-deps --remove-orphans=false tailbale
    ```
-4. Archive `updates/job.json` outside the queue after resolving the incident.
-   Retain the backup and failed files until satisfied, then restart the timer.
+4. Record the recovery and restart the timer. Do not remove `updates/job.json`;
+   the updater keeps the request ID so a browser retry cannot repeat the failed
+   update. Retain the backup and failed files until satisfied.
+
+   ```bash
+   sudo python3 update-tailbale.py --project-dir /opt/tailbale --acknowledge-recovery
+   sudo systemctl start tailbale-update.timer
+   ```
 
 Keep independent backups for disaster recovery.
 

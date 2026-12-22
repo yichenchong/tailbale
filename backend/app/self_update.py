@@ -85,6 +85,10 @@ def read_state(directory: Path) -> dict | None:
     return state
 
 
+def requires_recovery(job: dict) -> bool:
+    return job["phase"] == "failed" and bool(job.get("prior_image")) and not job.get("recovery_acknowledged")
+
+
 def write_state(directory: Path, state: dict) -> None:
     atomic_write_text(
         directory / "job.json",

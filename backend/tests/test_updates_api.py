@@ -98,6 +98,16 @@ def test_failed_switch_preserves_recovery_record(client, update_dir):
     assert client.post("/api/updates", json=SUBMISSION | {"id": "2" * 32}).status_code == 409
     assert self_update.read_state(update_dir) == recovery
 
+    self_update.write_state(update_dir, recovery | {"recovery_acknowledged": True})
+    acknowledged = self_update.read_state(update_dir)
+    retry = client.post("/api/updates", json=SUBMISSION)
+    assert retry.status_code == 202
+    assert retry.json()["phase"] == "failed"
+    assert retry.json()["recovery_required"] is False
+    assert self_update.read_state(update_dir) == acknowledged
+    new_id = {"id": "2" * 32, "prior_job_id": SUBMISSION["id"]}
+    assert client.post("/api/updates", json=SUBMISSION | new_id).json()["phase"] == "queued"
+
 
 def test_incomplete_download_does_not_queue_an_update(client, update_dir, monkeypatch):
     self_update.touch_heartbeat(update_dir)

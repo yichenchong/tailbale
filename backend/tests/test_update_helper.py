@@ -1,6 +1,7 @@
 """Host helper tests: no Docker daemon, network, sleeps, or real deployment."""
 import importlib.util
 import json
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -27,6 +28,9 @@ def update(tmp_path, monkeypatch):
     (project / helper.HOST_STATE_DIR).mkdir(parents=True)
     directory = tmp_path / "data" / "updates"
     directory.mkdir(parents=True)
+    (directory.parent / "db").mkdir()
+    (directory.parent / "db" / "tailbale.db").touch()
+    (project / helper.HOST_STATE_DIR / helper.ACTIVE_QUEUE_NAME).write_text(json.dumps(str(directory)))
     helper.pin_image(project, OLD)
     store = {"state": {
         "id": "1" * 32, "version": "1.2.0", "digest": "sha256:" + "b" * 64,
@@ -60,6 +64,9 @@ def update(tmp_path, monkeypatch):
         fail_rollback = False
         docker_unavailable = False
         deployment = "original deployment"
+
+        def freeze(self):
+            return directory.parent
 
         def running_version(self, image, data):
             assert data == directory.parent
@@ -99,7 +106,7 @@ def update(tmp_path, monkeypatch):
     return SimpleNamespace(
         project=project, directory=directory, state=store, events=events,
         compose=compose, release=release,
-        run=lambda: helper.Updater(project, compose, directory).process(directory.parent),
+        run=lambda: helper.run_queue(project, compose),
     )
 
 
@@ -239,6 +246,7 @@ def test_compose_snapshots_data_and_only_recreates_tailbale(tmp_path, monkeypatc
     compose = helper.Compose(tmp_path)
     commands = []
     source = {
+        "x-tailbale-compatibility": "true",
         "name": "original", "services": {"tailbale": {
             "image": OLD, "environment": {"VALUE": "$$literal"},
             "volumes": [{"type": "bind", "source": str(tmp_path), "target": "/data"}],
@@ -247,7 +255,7 @@ def test_compose_snapshots_data_and_only_recreates_tailbale(tmp_path, monkeypatc
 
     def run(command, timeout, config=None):
         commands.append((command, timeout, config))
-        return json.dumps(source) if config is None else ""
+        return json.dumps(source) if command[-3:] == ["config", "--format", "json"] else ""
 
     monkeypatch.setattr(compose, "run", run)
     assert compose.freeze() == tmp_path
@@ -257,7 +265,7 @@ def test_compose_snapshots_data_and_only_recreates_tailbale(tmp_path, monkeypatc
     command, timeout, config = commands[-1]
     assert timeout == 180
     assert command == [
-        "docker", "compose", "--project-directory", str(tmp_path),
+        "docker", "compose", "--compatibility", "--project-directory", str(tmp_path),
         "--project-name", "original", "--env-file", "/dev/null", "-f", "-",
         "up", "-d", "--no-deps", "--no-build", "--pull", "missing",
         "--remove-orphans=false", "tailbale",
@@ -277,7 +285,7 @@ def test_compose_refuses_non_absolute_data_bind(tmp_path, monkeypatch, mount):
     helper.pin_image(tmp_path, OLD)
     compose = helper.Compose(tmp_path)
     config = {"services": {"tailbale": {"image": OLD, "volumes": [mount]}}}
-    monkeypatch.setattr(compose, "command", lambda arguments: json.dumps(config))
+    monkeypatch.setattr(compose, "command", lambda arguments, **_kwargs: json.dumps(config))
     with pytest.raises(ValueError):
         compose.freeze()
 
@@ -292,7 +300,7 @@ def test_compose_rejects_symlinked_data_directory(tmp_path, monkeypatch):
     config = {"services": {"tailbale": {"image": OLD, "volumes": [
         {"type": "bind", "source": str(alias), "target": "/data"},
     ]}}}
-    monkeypatch.setattr(compose, "command", lambda *_args: json.dumps(config))
+    monkeypatch.setattr(compose, "command", lambda *_args, **_kwargs: json.dumps(config))
     with pytest.raises(ValueError, match="canonical directory"):
         compose.freeze()
 
@@ -303,7 +311,7 @@ def test_compose_derives_data_source_from_resolved_configuration(tmp_path, monke
     config = {"name": "project", "services": {"tailbale": {"image": OLD, "volumes": [
         {"type": "bind", "source": str(tmp_path / "host-data"), "target": "/data"},
     ]}}}
-    monkeypatch.setattr(compose, "command", lambda arguments: json.dumps(config))
+    monkeypatch.setattr(compose, "command", lambda arguments, **_kwargs: json.dumps(config))
     assert compose.freeze() == tmp_path / "host-data"
 
 
@@ -343,7 +351,7 @@ def test_compose_uses_literal_dollars_for_host_paths_and_escapes_for_replay(tmp_
     data = tmp_path / "tail$bale"
     mount = {"type": "bind", "source": str(tmp_path / "tail$$bale"), "target": "/data"}
     config = {"services": {"tailbale": {"image": OLD, "volumes": [mount]}}}
-    monkeypatch.setattr(compose, "command", lambda *_args: json.dumps(config))
+    monkeypatch.setattr(compose, "command", lambda *_args, **_kwargs: json.dumps(config))
     assert compose.freeze() == data
     assert compose.config["services"]["tailbale"]["volumes"][0]["source"] == mount["source"]
 
@@ -399,7 +407,8 @@ def test_health_gate_requires_exact_image_version_and_running_state(
         compose.wait_healthy(NEW, "1.2.0", tmp_path)
 
 
-def test_version_and_health_probes_use_loopback_despite_environment_proxy(monkeypatch):
+@pytest.mark.parametrize("address", ["127.0.0.1", "::1"])
+def test_version_and_health_probes_use_loopback_despite_environment_proxy(monkeypatch, address):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             body = {"/api/health": {"status": "ok"}, "/api/version": {"version": "1.2.0"}}[self.path]
@@ -407,7 +416,16 @@ def test_version_and_health_probes_use_loopback_despite_environment_proxy(monkey
             self.end_headers()
             self.wfile.write(json.dumps(body).encode())
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    class LoopbackServer(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if address == "::1" else socket.AF_INET
+
+    try:
+        listener = LoopbackServer((address, 0), Handler)
+    except OSError:
+        if address == "::1":
+            pytest.skip("IPv6 loopback is unavailable")
+        raise
+    with listener as server:
         thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01))
         thread.start()
         monkeypatch.setenv("http_proxy", "http://127.0.0.1:0")
@@ -430,6 +448,11 @@ def test_health_gate_accepts_exact_healthy_candidate(tmp_path, monkeypatch):
         "Mounts": [{"Source": str(tmp_path), "Destination": "/data", "Type": "bind"}],
     })
     monkeypatch.setattr(compose, "probe_version", lambda _id: "1.2.0")
+    database_dir = tmp_path / "db"
+    database_dir.mkdir()
+    (database_dir / "tailbale.db").touch()
+    device, inode = helper.database_identity(tmp_path)
+    monkeypatch.setattr(compose, "run", lambda *_args: f"{device} {inode}")
     ticks = iter([0, 0])
     monkeypatch.setattr(helper.time, "monotonic", lambda: next(ticks))
     compose.wait_healthy(NEW, "1.2.0", tmp_path)
@@ -464,6 +487,73 @@ def test_interrupted_job_stays_in_original_queue_after_data_dir_change(update, t
     assert marker.exists()
     assert not (other / "updates" / "heartbeat").exists()
     assert helper.read_pin(update.project) == NEW
+
+
+def test_acknowledgment_retains_failed_job_identity_and_backup(update):
+    update.release.rollback_safe = False
+    update.compose.fail_candidate = True
+    update.run()
+    failed = update.state["state"]
+    assert helper.requires_recovery(failed)
+    helper.pin_image(update.project, OLD)
+    update.compose.image = OLD
+    helper.run_queue(update.project, update.compose, acknowledge_recovery=True)
+    acknowledged = update.state["state"]
+    assert acknowledged["id"] == failed["id"]
+    assert acknowledged["backup_path"] == failed["backup_path"]
+    assert Path(acknowledged["backup_path"]).read_bytes() == b"retained backup"
+    assert not helper.requires_recovery(acknowledged)
+
+
+def test_changed_queue_fails_old_queued_request_before_advertising_new_data(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    before = tmp_path / "previous"
+    after = tmp_path / "new"
+    compose = SimpleNamespace(freeze=lambda: before)
+    old_queue = before / "updates"
+    new_queue = after / "updates"
+    helper.run_queue(project, compose)
+    assert (old_queue / "heartbeat").exists()
+    helper.write_state(old_queue, {"id": "1" * 32, "phase": "queued"})
+    compose.freeze = lambda: after
+    helper.run_queue(project, compose)
+    assert helper.read_state(old_queue)["phase"] == "failed"
+    assert not (old_queue / "heartbeat").exists()
+    assert (new_queue / "heartbeat").exists()
+    assert helper.read_state(new_queue) is None
+
+
+@pytest.mark.parametrize("when", ["before_resume", "after_health"])
+def test_recovery_never_succeeds_against_replaced_database(update, monkeypatch, when):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    update.compose.interrupt = False
+    update.events.clear()
+
+    def replace_database():
+        db = update.directory.parent / "db"
+        db.rename(db.with_name("previous-db"))
+        db.mkdir()
+        (db / "tailbale.db").touch()
+
+    if when == "before_resume":
+        replace_database()
+    else:
+        wait_healthy = update.compose.wait_healthy
+
+        def replace_after_health(*args):
+            wait_healthy(*args)
+            replace_database()
+
+        monkeypatch.setattr(update.compose, "wait_healthy", replace_after_health)
+
+    update.run()
+    assert helper.requires_recovery(update.state["state"])
+    assert ("recreate", OLD) not in update.events
+    if when == "before_resume":
+        assert update.events == ["failed"]
 
 
 def test_recovery_does_not_replace_an_operator_supplied_image(update):
@@ -516,8 +606,12 @@ def test_recovery_requires_visible_journal_to_be_durable(update, monkeypatch, ph
     update.compose.interrupt = False
     update.events.clear()
 
-    def cannot_sync(_directory):
-        raise OSError("directory sync failed")
+    strict_sync = helper.fsync_directory_strict
+
+    def cannot_sync(directory):
+        if directory == update.directory:
+            raise OSError("directory sync failed")
+        strict_sync(directory)
 
     with monkeypatch.context() as patch:
         patch.setattr(helper, "fsync_directory_strict", cannot_sync)
@@ -650,13 +744,12 @@ def test_running_version_ignores_oneoff_and_probes_inspected_service(tmp_path, m
     assert checked == ["running"]
 
 
-def test_replacing_the_host_database_during_pull_aborts_before_backup(update, monkeypatch):
+@pytest.mark.parametrize("live_sees_replacement", [False, True])
+def test_replacing_the_host_database_during_pull_aborts_before_backup(update, monkeypatch, live_sees_replacement):
     compose = helper.Compose(update.project)
     data = update.directory.parent
     database_dir = data / "db"
-    database_dir.mkdir()
     database = database_dir / "tailbale.db"
-    database.touch()
     mounted = database.stat()
     monkeypatch.setattr(compose, "container", lambda: {
         "Id": "incumbent", "Config": {"Image": OLD}, "State": {"Running": True},
@@ -664,7 +757,12 @@ def test_replacing_the_host_database_during_pull_aborts_before_backup(update, mo
     })
     monkeypatch.setattr(compose, "_require_matching_config", lambda *_args: None)
     monkeypatch.setattr(compose, "probe_version", lambda _id: "1.1.0")
-    monkeypatch.setattr(compose, "run", lambda *_args: f"{mounted.st_dev} {mounted.st_ino}")
+
+    def container_stat(*_args):
+        seen = database.stat() if live_sees_replacement else mounted
+        return f"{seen.st_dev} {seen.st_ino}"
+
+    monkeypatch.setattr(compose, "run", container_stat)
     monkeypatch.setattr(update.compose, "running_version", compose.running_version)
 
     def replace_database(_image):

@@ -72,12 +72,8 @@ def _get_newer_release() -> self_update.Release | None:
     return None
 
 
-def _recovery_required(job: dict) -> bool:
-    return job["phase"] == "failed" and bool(job.get("prior_image"))
-
-
 def _public_job(job: dict) -> UpdateJob:
-    return UpdateJob.model_validate(job | {"recovery_required": _recovery_required(job)})
+    return UpdateJob.model_validate(job | {"recovery_required": self_update.requires_recovery(job)})
 
 
 @router.get("", response_model=UpdateStatus)
@@ -129,7 +125,7 @@ def queue_update(body: UpdateRequest, request: Request) -> UpdateJob:
             if previous_job is not None:
                 if previous_job["phase"] in self_update.ACTIVE_PHASES:
                     raise HTTPException(409, "A Tailbale update is already in progress")
-                if _recovery_required(previous_job):
+                if self_update.requires_recovery(previous_job):
                     raise HTTPException(409, "Resolve the previous update on the Docker host before trying again")
             if body.prior_job_id != (previous_job["id"] if previous_job is not None else None):
                 raise HTTPException(409, "Update status changed; check the current job before trying again")
