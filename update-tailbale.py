@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -134,16 +135,28 @@ class Compose:
             environment.pop("DOCKER_HOST", None)
         environment["COMPOSE_REMOVE_ORPHANS"] = "false"
         try:
-            result = subprocess.run(
-                arguments, text=True, capture_output=True, timeout=timeout,
-                check=False, env=environment, input=config,
-            )
+            with subprocess.Popen(
+                arguments, text=True, env=environment, start_new_session=True,
+                stdin=subprocess.PIPE if config is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as process:
+                try:
+                    stdout, stderr = process.communicate(config, timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    # Docker launches Compose as a plugin process. Killing only
+                    # the CLI could leave the timed-out `up` racing recovery.
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.communicate()
+                    raise
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise DockerCommandError("Docker command did not complete") from exc
-        if result.returncode:
-            LOG.error("Command failed (%s): %s", result.returncode, result.stderr)
+        if process.returncode:
+            LOG.error("Command failed (%s): %s", process.returncode, stderr)
             raise DockerCommandError("Docker command failed; see host logs")
-        return result.stdout
+        return stdout
 
     def freeze(self) -> Path:
         config = json.loads(self.command(["config", "--format", "json"]))
@@ -153,15 +166,15 @@ class Compose:
         mounts = [volume for volume in service.get("volumes", []) if volume.get("target") == "/data"]
         if len(mounts) != 1 or mounts[0].get("type") != "bind":
             raise ValueError("The /data volume must be one absolute host bind mount")
-        source = mounts[0].get("source", "")
+        # Compose escapes literal dollars in rendered config for reuse.
+        source = mounts[0].get("source", "").replace("$$", "$")
         if not source or not Path(source).is_absolute():
             raise ValueError("The /data bind mount source must be absolute")
         data = Path(source).resolve()
-        mounts[0]["source"] = str(data)
+        mounts[0]["source"] = str(data).replace("$", "$$")
         image = service.pop("image")
         self.deployment = sha256(json.dumps([self.docker, config], sort_keys=True).encode()).hexdigest()
         service["image"] = image
-        # Compose's resolved output already escapes literal dollar signs for reuse.
         self.config = config
         return data
 
@@ -207,7 +220,9 @@ class Compose:
 
     def probe_version(self, container_id: str) -> str:
         response = json.loads(self.run([*self.docker, "exec", container_id, "python", "-c", PROBE], 20))
-        version = response["version"]
+        version = response.get("version") if isinstance(response, dict) else None
+        if not isinstance(version, str):
+            raise ValueError("The application returned an invalid version response")
         version_key(version)
         return version
 
@@ -290,6 +305,12 @@ class Updater:
         )
 
     def _recover(self, candidate: str) -> None:
+        # A previous atomic rename can be visible even if its directory sync
+        # failed. Commit the recovery record before touching the deployment.
+        try:
+            fsync_directory_strict(self.directory)
+        except OSError as exc:
+            raise StateWriteError("Could not make update recovery progress durable") from exc
         phase = self.state["phase"]
         rolling_back = phase == "rolling_back"
         try:

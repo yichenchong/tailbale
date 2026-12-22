@@ -234,12 +234,16 @@ administrators. Create a host `.env` there with your existing production
 settings, including the **same absolute** `HOST_DATA_DIR` and any `HOST_PORT`,
 `BIND_ADDR`, `PORT` or `DOCKER_SOCKET_PATH` overrides. Use the same Compose project
 name as your running install (set `COMPOSE_PROJECT_NAME` in `.env` if customized).
-Before migrating from `deploy.sh` or `docker run`, back up your deployment and
-run the pin and pull commands below while the old container is still running.
-Initialization pins the latest published release, which may be newer than your
-running version. After the pull succeeds, stop and remove only the old
-orchestrator before running `up`; leave its data, networks, and edge containers
-in place. If the stored Docker socket path was custom, set
+Before enabling in-app updates on **any existing install**, back up your
+deployment: the initial Compose cutover bypasses the update helper and its
+database backup. Run the pin and pull commands below while the old container
+is still running. Initialization keeps an existing pin or pins the latest
+published release. Check the running version at `/api/version` and compare
+it with the version printed by the `docker run` command below. **Do not proceed**
+if the pinned image is older than the running version or you cannot verify
+both versions. When migrating from `deploy.sh` or `docker run`, stop and remove
+only the old orchestrator after those checks pass. Leave its data, networks,
+and edge containers in place. If the stored Docker socket path was custom, set
 **Settings → Docker** to `unix:///var/run/docker.sock` after the switch: Compose
 binds the socket at that path inside the container regardless of the host path.
 Verify Docker discovery before enabling the timer.
@@ -249,6 +253,9 @@ cd /opt/tailbale
 sudo python3 update-tailbale.py --project-dir /opt/tailbale --init
 sudo docker compose --env-file .env --env-file .tailbale-image.env \
   -f docker-compose.prod.yml -f docker-compose.update.yml pull tailbale
+sudo docker run --rm --entrypoint cat \
+  "$(sudo sed -n 's/^TAILBALE_IMAGE=//p' .tailbale-image.env)" /app/VERSION
+# Continue only after verifying the pinned version is not older.
 # If migrating from deploy.sh or docker run, stop and remove the old orchestrator now.
 sudo docker compose --env-file .env --env-file .tailbale-image.env \
   -f docker-compose.prod.yml -f docker-compose.update.yml up -d --no-deps --remove-orphans=false tailbale
@@ -283,8 +290,16 @@ Consult the release notes and the prior digest and backup path in
 2. Move the failed `db/tailbale.db` and any accompanying `-wal`, `-shm`, or
    `-journal` files together to a private recovery directory. Restore the
    recorded SQLite backup as `db/tailbale.db`, preserving ownership and permissions.
-3. Set `TAILBALE_IMAGE` in `.tailbale-image.env` to the recorded prior digest,
-   start only the `tailbale` service, and verify its version and health.
+3. Set `TAILBALE_IMAGE` in `.tailbale-image.env` to the full `prior_image`
+   reference from `job.json`. From the project directory, recreate only the
+   orchestrator, then verify its version and health. Do not use `compose start`,
+   which would restart the failed container without applying the restored pin.
+
+   ```bash
+   sudo docker compose --env-file .env --env-file .tailbale-image.env \
+     -f docker-compose.prod.yml -f docker-compose.update.yml \
+     up -d --no-deps --remove-orphans=false tailbale
+   ```
 4. Archive `updates/job.json` outside the queue after resolving the incident.
    Retain the backup and failed files until satisfied, then restart the timer.
 

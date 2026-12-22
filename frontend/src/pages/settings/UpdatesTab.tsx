@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { Loader2 } from "lucide-react"
 import { api, type UpdatePhase } from "@/lib/api"
-import { UnauthorizedError } from "@/lib/api/core"
+import { ApiResponseError, UnauthorizedError } from "@/lib/api/core"
+import type { UpdateStatus, UpdateSubmission } from "@/lib/api/updates"
 import { useLatestRequest } from "@/lib/useLatestRequest"
 import { useResource } from "@/lib/useResource"
 import { errorMessage } from "@/lib/utils"
@@ -23,23 +24,26 @@ const mapStatusError = (error: unknown) =>
 
 export function UpdatesTab() {
   const [queueing, setQueueing] = useState(false)
-  const [failedSubmission, setFailedSubmission] = useState<{
-    version: string
-    priorJobId?: string
-    message: string
-  } | null>(null)
+  const [pendingSubmission, setPendingSubmission] = useState<UpdateSubmission | null>(null)
+  const [submissionError, setSubmissionError] = useState<string | null>(null)
   const queueRequest = useLatestRequest()
   const queueInFlight = useRef(false)
   const statusFetcher = useCallback(() => api.updates.status(), [])
+  const onStatus = useCallback((next: UpdateStatus) => {
+    // A changed job means this submission was accepted or lost the race.
+    // The server rejects stale retries if another job has taken its place.
+    if (pendingSubmission && (next.job?.id ?? null) !== pendingSubmission.prior_job_id) {
+      setPendingSubmission(null)
+      setSubmissionError(null)
+    }
+  }, [pendingSubmission])
   const { data: status, loading, error, refresh, setData } = useResource(statusFetcher, {
-    mapError: mapStatusError,
+    mapError: mapStatusError, onData: onStatus,
   })
   const phase = status?.job?.phase
   const active = !!phase && phase !== "succeeded" && phase !== "rolled_back" && phase !== "failed"
   const sessionExpired = error === sessionExpiredMessage
-  const pollMs = sessionExpired ? undefined : active || error ? 2000 : status?.enabled ? 15000 : undefined
-  const acceptedSubmission = status?.job && failedSubmission &&
-    status.job.version === failedSubmission.version && status.job.id !== failedSubmission.priorJobId
+  const pollMs = sessionExpired ? undefined : active || error || pendingSubmission ? 2000 : status?.enabled ? 15000 : undefined
 
   // Keep the last known job visible while the main container is unavailable.
   // Pausing during POST lets its authoritative response invalidate older GETs.
@@ -73,27 +77,32 @@ export function UpdatesTab() {
   const canUpdate = !!status?.enabled && status.helper_online && !status.job?.recovery_required &&
     !active && !queueing && !error
 
-  const install = async () => {
-    if (!status || !canUpdate || !release || queueInFlight.current) return
-    if (!window.confirm(`Update tailBale to ${release.version}? tailBale will restart and this page will temporarily lose connection. Existing edge services keep running. A database backup is taken first; automatic rollback is attempted only when compatible. Continue?`)) return
+  const install = async (retry = false) => {
+    if (!status || !canUpdate || queueInFlight.current) return
+    let submission = pendingSubmission
+    if (retry) {
+      if (!submission || (status.job?.id ?? null) !== submission.prior_job_id) return
+    } else {
+      if (submission || !release) return
+      if (!window.confirm(`Update tailBale to ${release.version}? tailBale will restart and this page will temporarily lose connection. Existing edge services keep running. A database backup is taken first; automatic rollback is attempted only when compatible. Continue?`)) return
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("")
+      submission = { id, version: release.version, prior_job_id: status.job?.id ?? null }
+    }
     queueInFlight.current = true
     const token = queueRequest.next()
     setQueueing(true)
-    setFailedSubmission(null)
+    setSubmissionError(null)
     setData(status)
     try {
-      const job = await api.updates.queue(release.version)
+      const job = await api.updates.queue(submission)
       if (!queueRequest.isCurrent(token)) return
+      setPendingSubmission(null)
       setData({ ...status, job })
     } catch (e) {
       if (!queueRequest.isCurrent(token)) return
-      setFailedSubmission({
-        version: release.version,
-        priorJobId: status.job?.id,
-        message: errorMessage(e, "Could not confirm the update request. Check the update status before retrying."),
-      })
-      // A lost response does not imply the helper rejected the request.
-      void refresh({ background: true })
+      setSubmissionError(errorMessage(e, "Could not confirm the update request."))
+      const rejected = e instanceof ApiResponseError && [409, 415, 422].includes(e.status)
+      if (retry || !rejected) setPendingSubmission(submission)
     } finally {
       queueInFlight.current = false
       if (queueRequest.isCurrent(token)) setQueueing(false)
@@ -140,7 +149,7 @@ export function UpdatesTab() {
             <button
               type="button"
               onClick={() => { void install() }}
-              disabled={!canUpdate}
+              disabled={!canUpdate || !!pendingSubmission}
               aria-busy={queueing}
               className="rounded-md bg-zinc-900 px-4 py-2 font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
             >
@@ -171,7 +180,15 @@ export function UpdatesTab() {
           <button type="button" className="mt-2 font-medium underline" onClick={() => { void refresh({ background: true }) }}>Retry now</button>
         </div>
       )}
-      {failedSubmission && !acceptedSubmission && <p role="alert" className="text-sm text-red-800">{failedSubmission.message}</p>}
+      {submissionError && <p role="alert" className="text-sm text-red-800">{submissionError}</p>}
+      {pendingSubmission && (
+        <div className="text-sm text-zinc-600">
+          <p>Waiting to confirm the request for version {pendingSubmission.version}. Retrying uses the same request.</p>
+          <button type="button" disabled={!canUpdate} className="mt-1 font-medium underline disabled:opacity-50" onClick={() => { void install(true) }}>
+            Retry same request
+          </button>
+        </div>
+      )}
     </div>
   )
 }

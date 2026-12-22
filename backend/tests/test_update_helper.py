@@ -5,6 +5,7 @@ import sqlite3
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -284,17 +285,51 @@ def test_compose_derives_data_source_from_resolved_configuration(tmp_path, monke
 
 def test_compose_ignores_shell_image_override(tmp_path, monkeypatch):
     monkeypatch.setenv("TAILBALE_IMAGE", "untrusted/image:latest")
-    calls = []
-
-    def run(arguments, **kwargs):
-        calls.append(kwargs)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(helper.subprocess, "run", run)
+    popen = MagicMock()
+    process = popen.return_value.__enter__.return_value
+    process.communicate.return_value = ("", "")
+    process.returncode = 0
+    monkeypatch.setattr(helper.subprocess, "Popen", popen)
     helper.Compose(tmp_path).command(["config", "--format", "json"])
-    assert "TAILBALE_IMAGE" not in calls[0]["env"]
-    assert calls[0]["timeout"] == 60
-    assert "shell" not in calls[0]
+    assert "TAILBALE_IMAGE" not in popen.call_args.kwargs["env"]
+    process.communicate.assert_called_once_with(None, timeout=60)
+
+
+def test_timed_out_compose_command_kills_plugin_group_before_returning(monkeypatch):
+    command = ["docker", "compose", "up"]
+    popen = MagicMock()
+    process = popen.return_value.__enter__.return_value
+    process.pid = 415
+    process.communicate.side_effect = [helper.subprocess.TimeoutExpired(command, 1), ("", "")]
+    monkeypatch.setattr(helper.subprocess, "Popen", popen)
+    kill_group = MagicMock()
+    monkeypatch.setattr(helper.os, "killpg", kill_group)
+
+    with pytest.raises(helper.DockerCommandError):
+        helper.Compose.run(command, timeout=1)
+
+    assert popen.call_args.kwargs["start_new_session"]
+    kill_group.assert_called_once_with(process.pid, helper.signal.SIGKILL)
+    assert process.communicate.call_args.args == ()
+
+
+def test_compose_uses_literal_dollars_for_host_paths_and_escapes_for_replay(tmp_path, monkeypatch):
+    helper.pin_image(tmp_path, OLD)
+    compose = helper.Compose(tmp_path)
+    data = tmp_path / "tail$bale"
+    mount = {"type": "bind", "source": str(tmp_path / "tail$$bale"), "target": "/data"}
+    config = {"services": {"tailbale": {"image": OLD, "volumes": [mount]}}}
+    monkeypatch.setattr(compose, "command", lambda *_args: json.dumps(config))
+    assert compose.freeze() == data
+    assert compose.config["services"]["tailbale"]["volumes"][0]["source"] == mount["source"]
+
+
+@pytest.mark.parametrize("body", ['{"version":123}', "null", "{}"])
+def test_candidate_health_rejects_invalid_version_response(tmp_path, monkeypatch, body):
+    compose = helper.Compose(tmp_path)
+    monkeypatch.setattr(compose, "run", lambda *_args: body)
+    with pytest.raises(ValueError, match="invalid version response"):
+        compose.probe_version("candidate")
 
 
 def test_updater_refuses_remote_docker_daemon(tmp_path, monkeypatch):
@@ -389,6 +424,28 @@ def test_interrupted_rollback_retries_transient_docker_failure(update):
     update.run()
     assert update.state["state"]["phase"] == "rolled_back"
     assert update.events.count("backup") == 1
+
+
+@pytest.mark.parametrize("phase", ["switching", "rolling_back"])
+def test_recovery_requires_visible_journal_to_be_durable(update, monkeypatch, phase):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    update.state["state"]["phase"] = phase
+    update.compose.interrupt = False
+    update.events.clear()
+
+    def cannot_sync(_directory):
+        raise OSError("directory sync failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(helper, "fsync_directory_strict", cannot_sync)
+        with pytest.raises(helper.StateWriteError):
+            update.run()
+    assert not update.events
+    assert helper.read_pin(update.project) == NEW
+    update.run()
+    assert update.state["state"]["phase"] == ("succeeded" if phase == "switching" else "rolled_back")
 
 
 def test_status_write_failure_does_not_turn_success_into_rollback(update, monkeypatch):

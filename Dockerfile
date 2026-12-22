@@ -12,20 +12,17 @@ WORKDIR /app
 
 # Install lego (ACME client) for certificate management
 ARG LEGO_VERSION=4.21.0
-ARG TARGETARCH=amd64
-ARG TARGETVARIANT
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
-    && case "${TARGETARCH}/${TARGETVARIANT}" in \
-        amd64/*) lego_arch="amd64" ;; \
-        arm64/*) lego_arch="arm64" ;; \
-        arm/v6) lego_arch="armv6" ;; \
-        arm/v7|arm/) lego_arch="armv7" ;; \
-        armv6/*) lego_arch="armv6" ;; \
-        armv7/*) lego_arch="armv7" ;; \
-        *) echo "Unsupported TARGETARCH=${TARGETARCH} TARGETVARIANT=${TARGETVARIANT}" >&2; exit 1 ;; \
+    && arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+        amd64|arm64) lego_arch="$arch" ;; \
+        armel) lego_arch="armv6" ;; \
+        armhf) lego_arch="armv7" ;; \
+        *) echo "Unsupported Debian architecture: $arch" >&2; exit 1 ;; \
     esac \
     && curl -fsSL "https://github.com/go-acme/lego/releases/download/v${LEGO_VERSION}/lego_v${LEGO_VERSION}_linux_${lego_arch}.tar.gz" \
        | tar -xz -C /usr/local/bin lego \
+    && lego --version \
     && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies

@@ -23,6 +23,12 @@ export interface UpdateRelease {
   url: string
 }
 
+export interface UpdateSubmission {
+  id: string
+  version: string
+  prior_job_id: string | null
+}
+
 async function withDeadline<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(new Error("Update request timed out")), 15000)
@@ -36,5 +42,5 @@ async function withDeadline<T>(request: (signal: AbortSignal) => Promise<T>): Pr
 export const updatesApi = {
   status: () => withDeadline((signal) => getSafe<UpdateStatus>("/updates", { signal })),
   release: () => withDeadline((signal) => get<UpdateRelease | null>("/updates/release", { signal })),
-  queue: (version: string) => withDeadline((signal) => post<UpdateJob>("/updates", { version }, { signal })),
+  queue: (submission: UpdateSubmission) => withDeadline((signal) => post<UpdateJob>("/updates", submission, { signal })),
 }

@@ -24,6 +24,12 @@ export class UnauthorizedError extends Error {
   }
 }
 
+export class ApiResponseError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message)
+  }
+}
+
 interface RequestConfig {
   // When false, a 401 throws `UnauthorizedError` instead of redirecting to
   // /login. Defaults to true (redirect), matching `api.get`.
@@ -65,7 +71,7 @@ async function request<T>(path: string, options?: RequestInit, config?: RequestC
   }
   if (!res.ok) {
     const body = await res.json().catch(() => null)
-    throw new Error(formatErrorDetail(body?.detail) || `Request failed: ${res.status}`)
+    throw new ApiResponseError(res.status, formatErrorDetail(body?.detail) || `Request failed: ${res.status}`)
   }
   if (res.status === 204) return undefined as T
   // An empty (or whitespace-only) but non-204 body would make res.json() throw

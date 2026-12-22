@@ -89,7 +89,9 @@ describe("Settings Updates tab", () => {
     await tick(15000)
     fireEvent.click(screen.getByRole("button", { name: "Update to 1.1.0" }))
     await flush()
-    expect(api.updates.queue).toHaveBeenCalledWith("1.1.0")
+    expect(api.updates.queue).toHaveBeenCalledWith({
+      id: expect.stringMatching(/^[0-9a-f]{32}$/), version: "1.1.0", prior_job_id: null,
+    })
     expect(screen.getByText("Queued — 1.1.0")).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Update to 1.1.0" })).toBeDisabled()
     await act(async () => { stale.resolve(initial) })
@@ -123,6 +125,7 @@ describe("Settings Updates tab", () => {
     })
     fireEvent.click(screen.getByRole("button", { name: "Update to 1.1.0" }))
     await flush()
+    await tick(2000)
     expect(screen.getByText("Restarting tailBale — 1.1.0")).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Update to 1.1.0" })).toBeDisabled()
     expect(api.updates.queue).toHaveBeenCalledTimes(1)
@@ -160,11 +163,28 @@ describe("Settings Updates tab", () => {
     await check()
     fireEvent.click(screen.getByRole("button", { name: "Update to 1.1.0" }))
     expect(screen.getByRole("button", { name: "Queueing update..." })).toBeDisabled()
-    vi.mocked(api.updates.status).mockResolvedValue({ ...initial, job: queued })
     await tick(15000)
+    await tick(2000)
+    expect(screen.getByRole("button", { name: "Update to 1.1.0" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "Retry same request" })).toBeEnabled()
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry same request" }))
+    await flush()
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch.mock.calls[1][1].body).toBe(fetch.mock.calls[0][1].body)
+    const { id } = JSON.parse(String(fetch.mock.calls[0][1].body))
+    vi.mocked(api.updates.status).mockResolvedValue({ ...initial, job: { ...queued, id } })
+    await tick(15000)
+    await tick(2000)
     expect(screen.getByText("Queued — 1.1.0")).toBeInTheDocument()
     expect(screen.queryByText("Update request timed out")).not.toBeInTheDocument()
-    expect(fetch).toHaveBeenCalledTimes(1)
+
+    vi.mocked(api.updates.status).mockResolvedValue({
+      ...initial, job: { ...queued, id: "another-job", version: "1.2.0" },
+    })
+    await tick(2000)
+    expect(screen.getByText("Queued — 1.2.0")).toBeInTheDocument()
+    expect(screen.queryByText("Update request timed out")).not.toBeInTheDocument()
   })
 
   it("offers sign-in instead of retrying an expired session", async () => {

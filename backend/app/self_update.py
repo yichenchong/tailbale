@@ -1,8 +1,8 @@
 """Disk and release protocol shared with the stdlib-only Linux host updater."""
 
-import fcntl
 import json
 import re
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -16,6 +16,7 @@ from app.fsutil import atomic_write_text, fsync_directory_strict
 REPOSITORY = "yichenchong/tailbale"
 IMAGE_REPOSITORY = f"ghcr.io/{REPOSITORY}"
 RELEASE_ASSET = "tailbale-update.json"
+HOST_UPDATES_SUPPORTED = sys.platform == "linux"
 ACTIVE_PHASES = frozenset({"queued", "pulling", "backing_up", "switching", "rolling_back"})
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
@@ -95,6 +96,8 @@ def write_state(directory: Path, state: dict) -> None:
 
 @contextmanager
 def queue_lock(directory: Path) -> Iterator[None]:
+    import fcntl
+
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (directory / "queue.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

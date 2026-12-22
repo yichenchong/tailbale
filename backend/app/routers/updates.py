@@ -2,8 +2,7 @@
 
 import time
 from http.client import HTTPException as UpstreamHTTPError
-from typing import Literal
-from uuid import uuid4
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -11,6 +10,7 @@ from pydantic import BaseModel, Field
 from app import self_update
 from app.auth import get_current_user
 from app.config import settings
+from app.fsutil import fsync_directory_strict
 from app.version import __version__
 
 router = APIRouter(prefix="/api/updates", tags=["updates"], dependencies=[Depends(get_current_user)])
@@ -40,8 +40,17 @@ class AvailableRelease(BaseModel):
     url: str
 
 
+JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+
 class UpdateRequest(BaseModel):
     version: str = Field(max_length=29)
+    id: JobId
+    prior_job_id: JobId | None
+
+
+def _enabled() -> bool:
+    return settings.self_update_enabled and self_update.HOST_UPDATES_SUPPORTED
 
 
 def _get_newer_release() -> self_update.Release | None:
@@ -62,16 +71,20 @@ def _recovery_required(job: dict) -> bool:
     return job["phase"] == "failed" and bool(job.get("prior_image"))
 
 
+def _public_job(job: dict) -> UpdateJob:
+    return UpdateJob.model_validate(job | {"recovery_required": _recovery_required(job)})
+
+
 @router.get("", response_model=UpdateStatus)
 def update_status() -> UpdateStatus:
     directory = settings.data_dir / "updates"
-    job = self_update.read_state(directory) if settings.self_update_enabled else None
+    enabled = _enabled()
+    job = self_update.read_state(directory) if enabled else None
     return UpdateStatus(
-        enabled=settings.self_update_enabled,
-        helper_online=settings.self_update_enabled and self_update.helper_online(directory),
+        enabled=enabled,
+        helper_online=enabled and self_update.helper_online(directory),
         current_version=__version__,
-        job=UpdateJob.model_validate(job | {"recovery_required": _recovery_required(job)})
-        if job is not None else None,
+        job=_public_job(job) if job is not None else None,
     )
 
 
@@ -85,9 +98,13 @@ def available_release() -> AvailableRelease | None:
 def queue_update(body: UpdateRequest, request: Request) -> UpdateJob:
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         raise HTTPException(415, "Content-Type must be application/json")
-    if not settings.self_update_enabled:
+    if not _enabled():
         raise HTTPException(409, "In-app updates are not enabled for this deployment")
     directory = settings.data_dir / "updates"
+    previous_job = self_update.read_state(directory)
+    if previous_job is not None and previous_job["id"] == body.id and previous_job["version"] == body.version:
+        fsync_directory_strict(directory)
+        return _public_job(previous_job)
     if not self_update.helper_online(directory):
         raise HTTPException(503, "The Tailbale host updater is offline")
     release = _get_newer_release()
@@ -97,12 +114,19 @@ def queue_update(body: UpdateRequest, request: Request) -> UpdateJob:
         with self_update.queue_lock(directory):
             previous_job = self_update.read_state(directory)
             if previous_job is not None:
+                if previous_job["id"] == body.id:
+                    if previous_job["version"] != body.version:
+                        raise HTTPException(409, "Update request ID belongs to a different version")
+                    fsync_directory_strict(directory)
+                    return _public_job(previous_job)
                 if previous_job["phase"] in self_update.ACTIVE_PHASES:
                     raise HTTPException(409, "A Tailbale update is already in progress")
                 if _recovery_required(previous_job):
                     raise HTTPException(409, "Resolve the previous update on the Docker host before trying again")
+            if body.prior_job_id != (previous_job["id"] if previous_job is not None else None):
+                raise HTTPException(409, "Update status changed; check the current job before trying again")
             job = {
-                "id": uuid4().hex,
+                "id": body.id,
                 "from_version": __version__,
                 "version": release.version,
                 "digest": release.digest,
@@ -110,7 +134,10 @@ def queue_update(body: UpdateRequest, request: Request) -> UpdateJob:
                 "message": "Waiting for the Docker host updater.",
                 "updated_at": time.time(),
             }
+            # The helper may have just created updates/. Make that directory
+            # entry durable before acknowledging a job stored underneath it.
+            fsync_directory_strict(directory.parent)
             self_update.write_state(directory, job)
     except BlockingIOError as exc:
         raise HTTPException(409, "A Tailbale update is already in progress") from exc
-    return UpdateJob.model_validate(job)
+    return _public_job(job)
