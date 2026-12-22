@@ -71,7 +71,6 @@ jobs:
           fi
           SH
           bash "$RUNNER_TEMP/verify-tailbale-tag"
-          echo "STAGING_TAG=v$VERSION-$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - name: Check release source and publication status
         id: release
         run: |
@@ -117,6 +116,8 @@ jobs:
         id: registry
         if: steps.release.outputs.staged == 'false'
         run: |
+          revision=$(git rev-parse HEAD)
+          staging_tag="v$VERSION-$revision"
           repository="${IMAGE#ghcr.io/}"
           token=$(curl --fail --silent --show-error --max-time 30 --get \
             --user "$GITHUB_ACTOR:$GH_TOKEN" --data-urlencode "service=ghcr.io" \
@@ -125,10 +126,10 @@ jobs:
           index="$RUNNER_TEMP/tailbale-index.json"
           status=$(curl --silent --show-error --max-time 30 --output "$index" --write-out '%{http_code}' \
             --header "Authorization: Bearer $token" --header "Accept: $INDEX_TYPES" \
-            "https://ghcr.io/v2/$repository/manifests/$STAGING_TAG")
+            "https://ghcr.io/v2/$repository/manifests/$staging_tag")
           case "$status" in
             200)
-              jq -e --arg revision "$(git rev-parse HEAD)" \
+              jq -e --arg revision "$revision" \
                 '.annotations["org.opencontainers.image.revision"] == $revision' "$index" >/dev/null
               read -r hash _ < <(sha256sum "$index")
               printf 'sha256:%s\n' "$hash" > "$RUNNER_TEMP/tailbale-digest"
@@ -146,12 +147,14 @@ jobs:
       - name: Build and stage the versioned image
         if: steps.registry.outputs.build == 'true'
         run: |
+          revision=$(git rev-parse HEAD)
+          staging_tag="v$VERSION-$revision"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker buildx build --platform linux/amd64,linux/arm64 \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.version=$VERSION" \
-            --annotation "index:org.opencontainers.image.revision=$(git rev-parse HEAD)" \
-            --tag "$IMAGE:$STAGING_TAG" --metadata-file "$RUNNER_TEMP/tailbale-image.json" --push .
+            --annotation "index:org.opencontainers.image.revision=$revision" \
+            --tag "$IMAGE:$staging_tag" --metadata-file "$RUNNER_TEMP/tailbale-image.json" --push .
           jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' \
             "$RUNNER_TEMP/tailbale-image.json" > "$RUNNER_TEMP/tailbale-digest"
       - name: Prepare update manifest
