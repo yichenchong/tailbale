@@ -26,6 +26,7 @@ export interface UseSettingsResult {
   savingSection: string | null
   testResult: TestResultState | null
   testingService: string | null
+  reload: () => Promise<void>
   save: (section: SettingsSection, body: Record<string, unknown>) => Promise<void>
   runTest: (service: SettingsTestService) => Promise<void>
   setError: (value: string) => void
@@ -128,6 +129,7 @@ export function useSettings(): UseSettingsResult {
     savingSection,
     testResult,
     testingService,
+    reload: load,
     save,
     runTest,
     setError,

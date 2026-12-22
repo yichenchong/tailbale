@@ -251,26 +251,32 @@ Verify Docker discovery before enabling the timer.
 
 ```bash
 cd /opt/tailbale
+docker_context=default  # Set this to the root-owned local context the updater will use.
 sudo python3 update-tailbale.py --project-dir /opt/tailbale --init
-sudo docker compose --env-file .env --env-file .tailbale-image.env \
+sudo docker --context "$docker_context" compose --env-file .env --env-file .tailbale-image.env \
   -f docker-compose.prod.yml -f docker-compose.update.yml pull tailbale
-sudo docker run --rm --entrypoint cat \
+sudo docker --context "$docker_context" run --rm --entrypoint cat \
   "$(sudo sed -n 's/^TAILBALE_IMAGE=//p' .tailbale-image.env)" /app/VERSION
 # Continue only after verifying the pinned version is not older.
 # If migrating from deploy.sh or docker run, stop and remove the old orchestrator now.
-sudo docker compose --env-file .env --env-file .tailbale-image.env \
+sudo docker --context "$docker_context" compose --env-file .env --env-file .tailbale-image.env \
   -f docker-compose.prod.yml -f docker-compose.update.yml up -d --no-deps --remove-orphans=false tailbale
 sudo install -m 0644 deploy/tailbale-update.{service,timer} /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now tailbale-update.timer
 ```
 
 For a checkout elsewhere, adjust `WorkingDirectory` and `ExecStart` in the
 installed service. If the daemon uses a non-default Docker context, configure
-`DOCKER_CONTEXT` in a drop-in for `tailbale-update.service`. If Docker is managed
-by a unit other than `docker.service`, set `DOCKER_SERVICE` to that unit in the
-drop-in. The timer only invokes the helper while the daemon service is active,
-even if the Docker socket is still listening during maintenance.
+`DOCKER_CONTEXT` in the drop-in's `[Service]` section to the same context
+used above. For a daemon managed by a unit other than `docker.service`, set
+`DOCKER_SERVICE` to its unit in `[Service]`, and add `After=` and `PartOf=`
+for that unit under `[Unit]`. This prevents the timer from starting Docker
+through its socket and stops an in-flight updater when the daemon is stopped.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now tailbale-update.timer
+```
+
 The helper is installed on the host and is not upgraded by
 the in-app flow; refresh it and the unit files from a trusted checkout when
 upgrading updater tooling.
@@ -296,7 +302,16 @@ directory. Restore the original `HOST_DATA_DIR` and Compose settings before
 starting the recovered orchestrator. For a database restore:
 
 1. Stop **both** `tailbale-update.timer` and `tailbale-update.service`, then stop
-   only the Compose `tailbale` service.
+   only the Compose `tailbale` service in the **same Docker context** as the updater.
+   Confirm the container stopped before touching the database files.
+
+   ```bash
+   cd /opt/tailbale
+   docker_context=default  # Use the context configured for the host updater.
+   sudo systemctl stop tailbale-update.timer tailbale-update.service
+   sudo docker --context "$docker_context" compose --env-file .env --env-file .tailbale-image.env \
+     -f docker-compose.prod.yml -f docker-compose.update.yml stop tailbale
+   ```
 2. Move the failed `db/tailbale.db` and any accompanying `-wal`, `-shm`, or
    `-journal` files together to a private recovery directory. Restore the
    recorded SQLite backup as `db/tailbale.db`, preserving ownership and permissions.
@@ -306,7 +321,7 @@ starting the recovered orchestrator. For a database restore:
    which would restart the failed container without applying the restored pin.
 
    ```bash
-   sudo docker compose --env-file .env --env-file .tailbale-image.env \
+   sudo docker --context "$docker_context" compose --env-file .env --env-file .tailbale-image.env \
      -f docker-compose.prod.yml -f docker-compose.update.yml \
      up -d --no-deps --remove-orphans=false tailbale
    ```
@@ -315,7 +330,8 @@ starting the recovered orchestrator. For a database restore:
    update. Retain the backup and failed files until satisfied.
 
    ```bash
-   sudo python3 update-tailbale.py --project-dir /opt/tailbale --acknowledge-recovery
+   sudo env DOCKER_CONTEXT="$docker_context" \
+     python3 update-tailbale.py --project-dir /opt/tailbale --acknowledge-recovery
    sudo systemctl start tailbale-update.timer
    ```
 
@@ -323,8 +339,12 @@ Keep independent backups for disaster recovery.
 
 For maintainers: the version workflow waits for CI on `main` and makes the
 GitHub release public only after the exact registry digest is anonymously
-readable. On the first run, make the newly created GHCR package public and
-retry publication of the staged draft. To retry an existing updater-capable tag
+readable. If GHCR denies the lookup on the very first run, verify in the
+package owner's account that `tailbale` does not exist, then manually run
+**Publish Tailbale image** with `bootstrap_first_package` enabled. Do not use
+that option to retry an existing package; grant the repository package access
+instead. Once the package exists, make it public and retry the staged draft
+with bootstrap off. To retry an existing updater-capable tag
 (including one skipped by the publishing queue), run **Publish Tailbale image**
 with the corresponding version. Retries also require a version-only bump on
 `main` whose parent passed push CI. Set repository

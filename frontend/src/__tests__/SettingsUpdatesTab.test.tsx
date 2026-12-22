@@ -52,6 +52,16 @@ describe("Settings Updates tab", () => {
     expect(screen.getByRole("button", { name: "Update to 1.1.0" })).toBeDisabled()
   })
 
+  it("detects same-version opt-in without reopening the tab", async () => {
+    vi.mocked(api.updates.status).mockResolvedValueOnce({ ...initial, enabled: false, helper_online: false })
+    render(<UpdatesTab />)
+    await flush()
+    await check()
+    expect(screen.getByRole("button", { name: "Update to 1.1.0" })).toBeDisabled()
+    await tick(15000)
+    expect(screen.getByRole("button", { name: "Update to 1.1.0" })).toBeEnabled()
+  })
+
   it.each([
     { result: release, message: "Version 1.1.0 is available." },
     { result: null, message: "You’re up to date. No newer release is available." },

@@ -450,9 +450,10 @@ def test_health_gate_accepts_exact_healthy_candidate(tmp_path, monkeypatch):
     monkeypatch.setattr(compose, "probe_version", lambda _id: "1.2.0")
     database_dir = tmp_path / "db"
     database_dir.mkdir()
-    (database_dir / "tailbale.db").touch()
-    device, inode = helper.database_identity(tmp_path)
-    monkeypatch.setattr(compose, "run", lambda *_args: f"{device} {inode}")
+    database = database_dir / "tailbale.db"
+    database.touch()
+    mounted = database.stat()
+    monkeypatch.setattr(compose, "run", lambda *_args: f"{mounted.st_dev} {mounted.st_ino}")
     ticks = iter([0, 0])
     monkeypatch.setattr(helper.time, "monotonic", lambda: next(ticks))
     compose.wait_healthy(NEW, "1.2.0", tmp_path)
@@ -505,7 +506,8 @@ def test_acknowledgment_retains_failed_job_identity_and_backup(update):
     assert not helper.requires_recovery(acknowledged)
 
 
-def test_changed_queue_fails_old_queued_request_before_advertising_new_data(tmp_path):
+@pytest.mark.parametrize("copied", [False, True])
+def test_changed_queue_fails_old_queued_request_before_advertising_new_data(tmp_path, copied):
     project = tmp_path / "project"
     project.mkdir()
     before = tmp_path / "previous"
@@ -515,13 +517,66 @@ def test_changed_queue_fails_old_queued_request_before_advertising_new_data(tmp_
     new_queue = after / "updates"
     helper.run_queue(project, compose)
     assert (old_queue / "heartbeat").exists()
-    helper.write_state(old_queue, {"id": "1" * 32, "phase": "queued"})
+    job = {"id": "1" * 32, "phase": "queued"}
+    helper.write_state(old_queue, job)
+    if copied:
+        new_queue.mkdir(parents=True)
+        helper.write_state(new_queue, job)
     compose.freeze = lambda: after
     helper.run_queue(project, compose)
     assert helper.read_state(old_queue)["phase"] == "failed"
     assert not (old_queue / "heartbeat").exists()
     assert (new_queue / "heartbeat").exists()
-    assert helper.read_state(new_queue) is None
+    if copied:
+        assert helper.read_state(new_queue)["phase"] == "failed"
+        assert helper.read_state(new_queue)["id"] == job["id"]
+    else:
+        assert helper.read_state(new_queue) is None
+
+
+def test_moving_idle_data_does_not_strand_the_queue(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    original = tmp_path / "original"
+    relocated = tmp_path / "relocated"
+    compose = SimpleNamespace(freeze=lambda: original)
+    helper.run_queue(project, compose)
+    (original / "updates" / "heartbeat").unlink()
+    original.rename(relocated)
+    compose.freeze = lambda: relocated
+    helper.run_queue(project, compose)
+    assert (relocated / "updates" / "heartbeat").exists()
+
+
+def test_missing_recovery_queue_blocks_new_updates(update, tmp_path, monkeypatch):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    update.directory.parent.rename(tmp_path / "unmounted")
+    new_data = tmp_path / "new"
+    monkeypatch.setattr(update.compose, "freeze", lambda: new_data)
+    with pytest.raises(ValueError, match="previous recovery queue is unavailable"):
+        update.run()
+    assert not (new_data / "updates" / "heartbeat").exists()
+
+
+def test_recovery_accepts_same_file_after_device_number_changes(update, monkeypatch):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    update.compose.interrupt = False
+    original_stat = Path.stat
+    database = update.directory.parent / "db" / "tailbale.db"
+
+    def remounted_stat(path, *args, **kwargs):
+        info = original_stat(path, *args, **kwargs)
+        if path == database:
+            return SimpleNamespace(st_dev=info.st_dev + 1, st_ino=info.st_ino)
+        return info
+
+    monkeypatch.setattr(Path, "stat", remounted_stat)
+    update.run()
+    assert update.state["state"]["phase"] == "succeeded"
 
 
 @pytest.mark.parametrize("when", ["before_resume", "after_health"])
@@ -658,7 +713,7 @@ def test_queue_directory_sync_failure_prevents_rollout(update, monkeypatch):
 
 
 @pytest.mark.parametrize("phase,terminal", [("switching", "succeeded"), ("rolling_back", "rolled_back")])
-@pytest.mark.parametrize("layout", ["paired", "lone", "unrelated", "started"])
+@pytest.mark.parametrize("layout", ["paired", "lone", "unrelated", "started", "name_taken"])
 @pytest.mark.parametrize("replacement_label", ["id", "name", "custom"])
 def test_interrupted_compose_replacement_recovers(update, monkeypatch, phase, terminal, layout, replacement_label):
     update.compose.interrupt = True
@@ -689,18 +744,27 @@ def test_interrupted_compose_replacement_recovers(update, monkeypatch, phase, te
     compose = helper.Compose(update.project)
     service = {"container_name": name[1:]} if replacement_label == "custom" else {}
     compose.config = {"name": "test", "services": {"tailbale": service}}
-    containers = [replacement] if layout == "lone" else [replacement, incumbent]
+    containers = [replacement] if layout in {"lone", "name_taken"} else [replacement, incumbent]
     if layout == "unrelated":
         replacement["Config"]["Labels"]["com.docker.compose.replace"] = "c" * 64
     if layout == "started":
         replacement["State"]["Status"] = "running"
     monkeypatch.setattr(compose, "service_containers", lambda: containers)
     monkeypatch.setattr(compose, "_service_hash", lambda _image: "matching")
-    monkeypatch.setattr(compose, "run", lambda args, _timeout: update.events.append(tuple(args)))
+
+    def run(args, _timeout):
+        if layout == "name_taken":
+            if args[1] == "rename":
+                raise helper.DockerCommandError("name already in use")
+            return "d" * 64
+        update.events.append(tuple(args))
+        return ""
+
+    monkeypatch.setattr(compose, "run", run)
     monkeypatch.setattr(update.compose, "prepare_recovery_target", compose.prepare_recovery_target)
     update.run()
 
-    if layout in {"unrelated", "started"}:
+    if layout in {"unrelated", "started", "name_taken"}:
         assert update.events == ["failed"]
         assert update.state["state"]["prior_image"] == OLD
     else:

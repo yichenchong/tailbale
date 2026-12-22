@@ -3,6 +3,8 @@ import { render, screen, waitFor, fireEvent, act } from "@testing-library/react"
 import { MemoryRouter } from "react-router-dom"
 import { cachedTimezone, _resetTimezoneCache } from "@/lib/useTimezone"
 import { mockSettings, mockFetch } from "./settingsTestUtils"
+import { api } from "@/lib/api"
+import SettingsPage from "@/pages/SettingsPage"
 
 beforeEach(() => {
   vi.restoreAllMocks()
@@ -18,6 +20,28 @@ describe("SettingsPage", () => {
       </MemoryRouter>
     )
     expect(screen.getByText("Loading settings...")).toBeInTheDocument()
+  })
+
+  it("opens Updates while the orchestrator settings endpoint is unavailable", async () => {
+    vi.stubGlobal("fetch", mockFetch())
+    vi.spyOn(api.settings, "all").mockRejectedValueOnce(new Error("Settings unavailable"))
+      .mockResolvedValue(mockSettings)
+    vi.spyOn(api.updates, "status").mockRejectedValueOnce(new Error("Orchestrator restarting"))
+      .mockResolvedValue({
+        enabled: true, helper_online: true, current_version: "1.1.0",
+        job: {
+          id: "update", version: "1.1.0", phase: "succeeded", updated_at: 1,
+          message: "Health verified", recovery_required: false,
+        },
+      })
+    render(<MemoryRouter><SettingsPage /></MemoryRouter>)
+    expect(await screen.findByText("Settings unavailable")).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("tab", { name: "Updates" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Retry now" }))
+    expect(await screen.findByText("Update succeeded — 1.1.0")).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("tab", { name: "General" }))
+    fireEvent.click(screen.getByRole("button", { name: "Retry settings" }))
+    expect(await screen.findByDisplayValue(mockSettings.general.base_domain)).toBeInTheDocument()
   })
 
   it("renders page title and tabs", async () => {

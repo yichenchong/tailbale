@@ -62,7 +62,7 @@ export function UpdatesTab() {
   const phase = status?.job?.phase
   const active = !!phase && phase !== "succeeded" && phase !== "rolled_back" && phase !== "failed"
   const sessionExpired = error === sessionExpiredMessage
-  const pollMs = sessionExpired ? undefined : active || error || pendingSubmission ? 2000 : status?.enabled ? 15000 : undefined
+  const pollMs = sessionExpired ? undefined : active || error || pendingSubmission ? 2000 : 15000
 
   // Keep the last known job visible while the main container is unavailable.
   // Pausing during POST lets its authoritative response invalidate older GETs.

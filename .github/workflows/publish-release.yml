@@ -14,6 +14,10 @@ on:
         type: string
         description: Existing version to publish (for example 1.3.0)
         required: true
+      bootstrap_first_package:
+        type: boolean
+        description: Confirmed in the owner account that no Tailbale GHCR package exists
+        default: false
 
 permissions:
   actions: read
@@ -38,6 +42,7 @@ jobs:
       IMAGE: ghcr.io/yichenchong/tailbale
       ROLLBACK_SAFE_VERSION: ${{ vars.TAILBALE_ROLLBACK_SAFE_VERSION }}
       GH_TOKEN: ${{ github.token }}
+      BOOTSTRAP: ${{ inputs.bootstrap_first_package == true }}
       INDEX_TYPES: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json
     steps:
       - name: Validate release version
@@ -119,10 +124,30 @@ jobs:
           revision=$(git rev-parse HEAD)
           staging_tag="v$VERSION-$revision"
           repository="${IMAGE#ghcr.io/}"
-          token=$(curl --fail --silent --show-error --max-time 30 --get \
+          bootstrap_if_absent() {
+            if [ "$BOOTSTRAP" = true ] && jq -e '. == null' "$RUNNER_TEMP/tailbale-release.json" >/dev/null; then
+              local package
+              package=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' \
+                --header "Authorization: Bearer $GH_TOKEN" \
+                "$GITHUB_API_URL/users/$GITHUB_REPOSITORY_OWNER/packages/container/tailbale")
+              if [ "$package" = 404 ]; then
+                echo 'build=true' >> "$GITHUB_OUTPUT"
+                return 0
+              fi
+            fi
+            echo "GHCR denied access. Check package permissions, or confirm absence before bootstrapping the first package." >&2
+            return 1
+          }
+          token_file="$RUNNER_TEMP/tailbale-registry-token.json"
+          token_status=$(curl --silent --show-error --max-time 30 --get \
+            --output "$token_file" --write-out '%{http_code}' \
             --user "$GITHUB_ACTOR:$GH_TOKEN" --data-urlencode "service=ghcr.io" \
-            --data-urlencode "scope=repository:$repository:pull,push" \
-            https://ghcr.io/token | jq -er .token)
+            --data-urlencode "scope=repository:$repository:pull,push" https://ghcr.io/token)
+          case "$token_status" in
+            200) token=$(jq -er .token "$token_file") ;;
+            401|403) bootstrap_if_absent; exit 0 ;;
+            *) echo "Could not authenticate to GHCR (HTTP $token_status)" >&2; exit 1 ;;
+          esac
           index="$RUNNER_TEMP/tailbale-index.json"
           status=$(curl --silent --show-error --max-time 30 --output "$index" --write-out '%{http_code}' \
             --header "Authorization: Bearer $token" --header "Accept: $INDEX_TYPES" \
@@ -136,6 +161,7 @@ jobs:
               echo 'build=false' >> "$GITHUB_OUTPUT"
               ;;
             404) echo 'build=true' >> "$GITHUB_OUTPUT" ;;
+            401|403) bootstrap_if_absent ;;
             *) echo "Could not read the versioned registry image (HTTP $status)" >&2; exit 1 ;;
           esac
       - uses: docker/setup-qemu-action@v3

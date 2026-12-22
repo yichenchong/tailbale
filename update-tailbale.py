@@ -39,6 +39,7 @@ LOG = logging.getLogger("tailbale.update")
 PIN_NAME = ".tailbale-image.env"
 HOST_STATE_DIR = ".tailbale-update"
 ACTIVE_QUEUE_NAME = "active-queue"
+RECOVERY_MARKER = "recovery-needed"
 RECOVERY_ATTEMPTS = 3
 PROBE = """import json, os, urllib.request
 base = 'http://localhost:' + os.environ.get('PORT', '8080')
@@ -68,8 +69,9 @@ def pin_image(project: Path, image: str) -> None:
 
 
 def database_identity(data: Path) -> list[int]:
-    info = (data / "db" / "tailbale.db").stat()
-    return [info.st_dev, info.st_ino]
+    # The filesystem ID survives changes in mount-time device numbering.
+    path = data / "db" / "tailbale.db"
+    return [os.statvfs(path).f_fsid, path.stat().st_ino]
 
 
 def backup_database(source: Path, destination: Path) -> None:
@@ -288,7 +290,16 @@ class Compose:
             if not by_id and predecessor != expected[name]:
                 continue
             if len(containers) == 1:
-                self.run([*self.docker, "rename", replacement["Id"], name], 30)
+                try:
+                    self.run([*self.docker, "rename", replacement["Id"], name], 30)
+                except DockerCommandError:
+                    owners = self.run([
+                        *self.docker, "container", "ls", "--all", "--quiet", "--no-trunc",
+                        "--filter", f"name=^/{re.escape(name)}$",
+                    ], 30).split()
+                    if any(owner != replacement["Id"] for owner in owners):
+                        raise ValueError(f"Another container occupies the recovery name {name}") from None
+                    raise
                 return
             if len(containers) == 2 and any(
                 other["Id"].startswith(prefix) and (not by_id or other["Id"] == predecessor)
@@ -310,12 +321,12 @@ class Compose:
         return self.probe_version(container["Id"])
 
     def _require_live_database(self, container_id: str, data: Path) -> None:
-        device, inode = database_identity(data)
+        local = (data / "db" / "tailbale.db").stat()
         mounted = self.run([
             *self.docker, "exec", container_id, "python", "-c",
             "import os; s = os.stat('/data/db/tailbale.db'); print(s.st_dev, s.st_ino)",
         ], 20).strip()
-        if mounted != f"{device} {inode}":
+        if mounted != f"{local.st_dev} {local.st_ino}":
             raise ValueError("The live database does not match the host backup source")
 
     def probe_version(self, container_id: str) -> str:
@@ -431,6 +442,13 @@ class Updater:
             fsync_directory_strict(self.directory)
         except OSError as exc:
             raise StateWriteError("Could not make update recovery progress durable") from exc
+        # Keep a guard outside the data mount before touching the deployment.
+        # An absent old queue is harmless only if this guard is absent too.
+        host_state = self.project / HOST_STATE_DIR
+        guard = host_state / RECOVERY_MARKER
+        if not guard.exists():
+            atomic_write_text(guard, "", fsync_dir=False)
+        fsync_directory_strict(host_state)
         phase = self.state["phase"]
         rolling_back = phase == "rolling_back"
         try:
@@ -578,6 +596,21 @@ def heartbeat(directory: Path) -> Iterator[None]:
 def run_queue(project: Path, compose: Compose, *, acknowledge_recovery: bool = False) -> None:
     host_state = project / HOST_STATE_DIR
     marker = host_state / ACTIVE_QUEUE_NAME
+    guard = host_state / RECOVERY_MARKER
+
+    def clear_guard_if_resolved(queue: Path) -> None:
+        if not guard.exists():
+            return
+        job = read_state(queue)
+        if not job or job["phase"] in {"queued", "pulling", "backing_up"}:
+            (queue / "heartbeat").unlink(missing_ok=True)
+            fsync_directory_strict(queue)
+            raise ValueError("The recovery journal is missing; restore it before continuing")
+        if job["phase"] not in ACTIVE_PHASES and not requires_recovery(job):
+            fsync_directory_strict(queue)
+            guard.unlink()
+            fsync_directory_strict(host_state)
+
     with queue_lock(host_state):
         try:
             recorded = Path(json.loads(marker.read_text()))
@@ -585,33 +618,49 @@ def run_queue(project: Path, compose: Compose, *, acknowledge_recovery: bool = F
             recorded = None
         configured = compose.freeze()
         directory = configured / "updates"
-        if recorded is not None and not recorded.is_dir():
-            raise ValueError("The previous update queue is unavailable; inspect the host recovery record")
+        if recorded is not None and not recorded.is_dir() and guard.exists():
+            raise ValueError("The previous recovery queue is unavailable; restore it before continuing")
         if acknowledge_recovery:
             if recorded != directory:
                 raise ValueError("Restore the original Compose data path before acknowledging recovery")
             with queue_lock(directory):
                 Updater(project, compose, directory).acknowledge_recovery()
+                clear_guard_if_resolved(directory)
             return
 
-        if recorded is not None and recorded != directory:
+        retired = None
+        if recorded is not None and recorded != directory and recorded.is_dir():
             with queue_lock(recorded):
                 (recorded / "heartbeat").unlink(missing_ok=True)
                 fsync_directory_strict(recorded)
+                clear_guard_if_resolved(recorded)
                 Updater(project, compose, recorded).process(configured)
-                job = read_state(recorded)
-                if job and (job["phase"] in ACTIVE_PHASES or requires_recovery(job)):
+                retired = read_state(recorded)
+                if retired and (retired["phase"] in ACTIVE_PHASES or requires_recovery(retired)):
                     return
+                clear_guard_if_resolved(recorded)
 
         with queue_lock(directory):
             # Remember the queue before any API can see a live heartbeat.
             fsync_directory_strict(project)
             if recorded != directory:
                 fsync_directory_strict(directory.parent)
+                copied = read_state(directory)
+                if copied and copied["phase"] in ACTIVE_PHASES:
+                    terminal = retired if retired and retired["id"] == copied["id"] else copied | {
+                        "phase": "failed",
+                        "message": "A queued job was copied to a new data directory. No update was started there.",
+                    }
+                    if requires_recovery(terminal):
+                        atomic_write_text(guard, "", fsync_dir=False)
+                        fsync_directory_strict(host_state)
+                    write_state(directory, terminal)
                 atomic_write_text(marker, json.dumps(str(directory)), fsync_dir=False)
             fsync_directory_strict(host_state)
+            clear_guard_if_resolved(directory)
             with heartbeat(directory):
                 Updater(project, compose, directory).process(configured)
+                clear_guard_if_resolved(directory)
 
 
 def main() -> int:

@@ -28,6 +28,7 @@ export default function SettingsPage() {
     savingSection,
     testResult,
     testingService,
+    reload,
     save,
     runTest,
     setError,
@@ -44,21 +45,15 @@ export default function SettingsPage() {
     setTab("General")
   }
 
-  if (loading) {
-    return <PageLoading>Loading settings...</PageLoading>
-  }
-
-  if (!settings) {
-    return (
-      <div className="p-8">
-        <PageError>{error || "Failed to load settings"}</PageError>
-      </div>
-    )
-  }
-
-  const tabs: readonly Tab[] = settings.general.developer_mode
+  const tabs: readonly Tab[] = settings?.general.developer_mode
     ? ALL_TABS
     : ALL_TABS.filter((item) => item !== "Developer")
+
+  const selectTab = (next: Tab) => {
+    setTab(next)
+    setTestResult(null)
+    if (settings) setError("")
+  }
 
   const onTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
     const currentIndex = tabs.indexOf(tab)
@@ -81,9 +76,7 @@ export default function SettingsPage() {
     }
     e.preventDefault()
     const nextTab = tabs[nextIndex]
-    setTab(nextTab)
-    setTestResult(null)
-    setError("")
+    selectTab(nextTab)
     tabRefs.current[nextTab]?.focus()
   }
 
@@ -104,7 +97,7 @@ export default function SettingsPage() {
             tabIndex={t === tab ? 0 : -1}
             ref={(el) => { tabRefs.current[t] = el }}
             onKeyDown={onTabKeyDown}
-            onClick={() => { setTab(t); setTestResult(null); setError("") }}
+            onClick={() => selectTab(t)}
             className={cn(
               "px-4 py-2 text-sm font-medium transition-colors",
               t === tab
@@ -117,15 +110,24 @@ export default function SettingsPage() {
         ))}
       </div>
 
-      {error && (
+      {settings && tab !== "Updates" && error && (
         <div role="alert" className="mt-4 max-w-lg rounded-md bg-red-50 px-4 py-3 text-sm text-red-800">{error}</div>
       )}
 
       <div className="mt-6 max-w-lg" role="tabpanel" id={TABPANEL_ID} aria-labelledby={tabButtonId(tab)}>
-        {tab === "General" && (
+        {tab !== "Updates" && loading && <PageLoading>Loading settings...</PageLoading>}
+        {tab !== "Updates" && !loading && !settings && (
+          <>
+            <PageError>{error || "Failed to load settings"}</PageError>
+            <button type="button" className="mt-2 text-sm font-medium underline" onClick={() => { void reload() }}>
+              Retry settings
+            </button>
+          </>
+        )}
+        {settings && tab === "General" && (
           <GeneralTab settings={settings.general} onSave={(b) => save("general", b)} saving={savingSection === "general"} version={version} />
         )}
-        {tab === "Cloudflare" && (
+        {settings && tab === "Cloudflare" && (
           <CloudflareTab
             settings={settings.cloudflare}
             onSave={(b) => save("cloudflare", b)}
@@ -135,7 +137,7 @@ export default function SettingsPage() {
             testResult={testResult?.service === "cloudflare" ? testResult.result : null}
           />
         )}
-        {tab === "Tailscale" && (
+        {settings && tab === "Tailscale" && (
           <TailscaleTab
             settings={settings.tailscale}
             onSave={(b) => save("tailscale", b)}
@@ -145,7 +147,7 @@ export default function SettingsPage() {
             testResult={testResult?.service === "tailscale" ? testResult.result : null}
           />
         )}
-        {tab === "Docker" && (
+        {settings && tab === "Docker" && (
           <DockerTab
             settings={settings.docker}
             onSave={(b) => save("docker", b)}
@@ -155,16 +157,16 @@ export default function SettingsPage() {
             testResult={testResult?.service === "docker" ? testResult.result : null}
           />
         )}
-        {tab === "Paths" && (
+        {settings && tab === "Paths" && (
           <PathsTab settings={settings.paths} onSave={(b) => save("paths", b)} saving={savingSection === "paths"} />
         )}
         {tab === "Updates" && (
           <UpdatesTab />
         )}
-        {tab === "Account" && (
+        {settings && tab === "Account" && (
           <AccountTab />
         )}
-        {tab === "Developer" && (
+        {settings && tab === "Developer" && (
           <DeveloperTab />
         )}
       </div>
