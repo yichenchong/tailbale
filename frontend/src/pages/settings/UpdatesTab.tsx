@@ -22,21 +22,40 @@ const sessionExpiredMessage = "Your session expired. Sign in to see the current 
 const mapStatusError = (error: unknown) =>
   error instanceof UnauthorizedError ? sessionExpiredMessage : errorMessage(error)
 
+const pendingKey = "tailbale.pendingUpdate"
+
+function readPendingSubmission(): UpdateSubmission | null {
+  try {
+    const saved = sessionStorage.getItem(pendingKey)
+    return saved ? JSON.parse(saved) as UpdateSubmission : null
+  } catch {
+    return null
+  }
+}
+
 export function UpdatesTab() {
   const [queueing, setQueueing] = useState(false)
-  const [pendingSubmission, setPendingSubmission] = useState<UpdateSubmission | null>(null)
-  const [submissionError, setSubmissionError] = useState<string | null>(null)
+  const [pendingSubmission, setPendingSubmission] = useState(readPendingSubmission)
+  const savePending = useCallback((submission: UpdateSubmission | null) => {
+    setPendingSubmission(submission)
+    try {
+      if (submission) sessionStorage.setItem(pendingKey, JSON.stringify(submission))
+      else sessionStorage.removeItem(pendingKey)
+    } catch {
+      // Retry still works within this view when storage is disabled.
+    }
+  }, [])
+  const [submissionError, setSubmissionError] = useState<{ message: string; priorJobId: string | null } | null>(null)
   const queueRequest = useLatestRequest()
   const queueInFlight = useRef(false)
   const statusFetcher = useCallback(() => api.updates.status(), [])
   const onStatus = useCallback((next: UpdateStatus) => {
     // A changed job means this submission was accepted or lost the race.
     // The server rejects stale retries if another job has taken its place.
-    if (pendingSubmission && (next.job?.id ?? null) !== pendingSubmission.prior_job_id) {
-      setPendingSubmission(null)
-      setSubmissionError(null)
-    }
-  }, [pendingSubmission])
+    const jobId = next.job?.id ?? null
+    if (pendingSubmission && jobId !== pendingSubmission.prior_job_id) savePending(null)
+    setSubmissionError(previous => previous?.priorJobId === jobId ? previous : null)
+  }, [pendingSubmission, savePending])
   const { data: status, loading, error, refresh, setData } = useResource(statusFetcher, {
     mapError: mapStatusError, onData: onStatus,
   })
@@ -92,21 +111,25 @@ export function UpdatesTab() {
     const token = queueRequest.next()
     setQueueing(true)
     setSubmissionError(null)
+    savePending(submission)
     setData(status)
     try {
       const job = await api.updates.queue(submission)
       if (!queueRequest.isCurrent(token)) return
-      setPendingSubmission(null)
+      savePending(null)
       setData({ ...status, job })
     } catch (e) {
       if (!queueRequest.isCurrent(token)) return
-      setSubmissionError(errorMessage(e, "Could not confirm the update request."))
+      setSubmissionError({
+        message: errorMessage(e, "Could not confirm the update request."),
+        priorJobId: submission.prior_job_id,
+      })
       if (e instanceof ApiResponseError && e.status === 410) {
-        setPendingSubmission(null)
+        savePending(null)
         void checkRelease()
-      } else {
-        const rejected = e instanceof ApiResponseError && [409, 415, 422].includes(e.status)
-        if (retry || !rejected) setPendingSubmission(submission)
+      } else if (e instanceof ApiResponseError && [409, 415, 422].includes(e.status)) {
+        if (!retry) savePending(null)
+        if (e.status === 409) await refresh({ background: true })
       }
     } finally {
       queueInFlight.current = false
@@ -189,8 +212,8 @@ export function UpdatesTab() {
           <button type="button" className="mt-2 font-medium underline" onClick={() => { void refresh({ background: true }) }}>Retry now</button>
         </div>
       )}
-      {submissionError && <p role="alert" className="text-sm text-red-800">{submissionError}</p>}
-      {pendingSubmission && (
+      {submissionError && <p role="alert" className="text-sm text-red-800">{submissionError.message}</p>}
+      {pendingSubmission && !queueing && (
         <div className="text-sm text-zinc-600">
           <p>Waiting to confirm the request for version {pendingSubmission.version}. Retrying uses the same request.</p>
           <button type="button" disabled={!canUpdate} className="mt-1 font-medium underline disabled:opacity-50" onClick={() => { void install(true) }}>

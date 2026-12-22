@@ -565,7 +565,8 @@ def test_queue_directory_sync_failure_prevents_rollout(update, monkeypatch):
 
 @pytest.mark.parametrize("phase,terminal", [("switching", "succeeded"), ("rolling_back", "rolled_back")])
 @pytest.mark.parametrize("layout", ["paired", "lone", "unrelated", "started"])
-def test_interrupted_compose_replacement_recovers(update, monkeypatch, phase, terminal, layout):
+@pytest.mark.parametrize("replacement_label", ["id", "name", "custom"])
+def test_interrupted_compose_replacement_recovers(update, monkeypatch, phase, terminal, layout, replacement_label):
     update.compose.interrupt = True
     with pytest.raises(KeyboardInterrupt):
         update.run()
@@ -574,13 +575,15 @@ def test_interrupted_compose_replacement_recovers(update, monkeypatch, phase, te
     update.events.clear()
 
     image, previous = (NEW, OLD) if phase == "switching" else (OLD, NEW)
-    name = "/test-tailbale-1"
+    name = "/custom-orchestrator" if replacement_label == "custom" else "/test-tailbale-1"
     predecessor = "a" * 64
+    label = {"id": predecessor, "name": "tailbale-1", "custom": name[1:]}[replacement_label]
     mounts = [{"Type": "bind", "Destination": "/data", "Source": str(update.directory.parent)}]
     replacement = {
         "Id": "b" * 64, "Name": f"/{predecessor[:12]}_{name[1:]}", "Mounts": mounts,
         "Config": {"Image": image, "Labels": {
-            "com.docker.compose.replace": predecessor, "com.docker.compose.config-hash": "matching",
+            "com.docker.compose.replace": label, "com.docker.compose.config-hash": "matching",
+            "com.docker.compose.container-number": "1",
         }},
         "State": {"Status": "created"},
     }
@@ -590,6 +593,8 @@ def test_interrupted_compose_replacement_recovers(update, monkeypatch, phase, te
         "State": {"Status": "exited"},
     }
     compose = helper.Compose(update.project)
+    service = {"container_name": name[1:]} if replacement_label == "custom" else {}
+    compose.config = {"name": "test", "services": {"tailbale": service}}
     containers = [replacement] if layout == "lone" else [replacement, incumbent]
     if layout == "unrelated":
         replacement["Config"]["Labels"]["com.docker.compose.replace"] = "c" * 64
@@ -624,7 +629,14 @@ def test_running_version_ignores_oneoff_and_probes_inspected_service(tmp_path, m
     }
     oneoff = {"Id": "oneoff", "Config": {"Labels": {"com.docker.compose.oneoff": "True"}}}
     monkeypatch.setattr(compose, "command", lambda *_args: "running\noneoff")
-    monkeypatch.setattr(compose, "run", lambda *_args: json.dumps([oneoff, service]))
+    database_dir = tmp_path / "db"
+    database_dir.mkdir()
+    database = database_dir / "tailbale.db"
+    database.touch()
+    mounted = database.stat()
+    monkeypatch.setattr(compose, "run", lambda args, _timeout: (
+        json.dumps([oneoff, service]) if args[1] == "inspect" else f"{mounted.st_dev} {mounted.st_ino}"
+    ))
     checked = []
     monkeypatch.setattr(compose, "probe_version", lambda container_id: checked.append(container_id) or "1.1.0")
     monkeypatch.setattr(compose, "_service_hash", lambda _image: "a" * 64)
@@ -636,6 +648,34 @@ def test_running_version_ignores_oneoff_and_probes_inspected_service(tmp_path, m
     with pytest.raises(ValueError, match="live Compose configuration differs"):
         compose.running_version(OLD, tmp_path)
     assert checked == ["running"]
+
+
+def test_replacing_the_host_database_during_pull_aborts_before_backup(update, monkeypatch):
+    compose = helper.Compose(update.project)
+    data = update.directory.parent
+    database_dir = data / "db"
+    database_dir.mkdir()
+    database = database_dir / "tailbale.db"
+    database.touch()
+    mounted = database.stat()
+    monkeypatch.setattr(compose, "container", lambda: {
+        "Id": "incumbent", "Config": {"Image": OLD}, "State": {"Running": True},
+        "Mounts": [{"Source": str(data), "Destination": "/data", "Type": "bind"}],
+    })
+    monkeypatch.setattr(compose, "_require_matching_config", lambda *_args: None)
+    monkeypatch.setattr(compose, "probe_version", lambda _id: "1.1.0")
+    monkeypatch.setattr(compose, "run", lambda *_args: f"{mounted.st_dev} {mounted.st_ino}")
+    monkeypatch.setattr(update.compose, "running_version", compose.running_version)
+
+    def replace_database(_image):
+        database_dir.rename(data / "previous-db")
+        database_dir.mkdir()
+        database.touch()
+
+    monkeypatch.setattr(update.compose, "pull", replace_database)
+    update.run()
+    assert update.events == ["pulling", "failed"]
+    assert helper.read_pin(update.project) == OLD
 
 
 @pytest.mark.parametrize("security", ["name=rootless", "name=userns"])

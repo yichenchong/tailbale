@@ -128,7 +128,7 @@ class Compose:
             "compose", "--project-directory", str(self.project),
             "--project-name", self.config["name"], "--env-file", "/dev/null", "-f", "-",
         ]
-        return self.run(self.docker + frozen + arguments, timeout, json.dumps(self.config))
+        return self.run(self.docker + frozen + arguments, timeout, json.dumps(self.config, ensure_ascii=False))
 
     @staticmethod
     def run(arguments: list[str], timeout: int, config: str | None = None) -> str:
@@ -142,7 +142,7 @@ class Compose:
         environment["COMPOSE_REMOVE_ORPHANS"] = "false"
         try:
             with subprocess.Popen(
-                arguments, text=True, env=environment, start_new_session=True,
+                arguments, encoding="utf-8", env=environment, start_new_session=True,
                 stdin=subprocess.PIPE if config is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ) as process:
@@ -249,20 +249,34 @@ class Compose:
         # removes its predecessor, then renames and starts the replacement.
         # Repair only a verified intermediate step of that sequence.
         for replacement in containers:
-            if replacement["State"].get("Status") != "created":
+            match = re.fullmatch(r"/([0-9a-f]{12})_(.+)", replacement.get("Name", ""))
+            if replacement["State"].get("Status") != "created" or match is None:
                 continue
-            predecessor = replacement["Config"]["Labels"].get("com.docker.compose.replace", "")
-            if not re.fullmatch(r"[0-9a-f]{64}", predecessor):
+            prefix, name = match.groups()
+            labels = replacement["Config"]["Labels"]
+            number = labels.get("com.docker.compose.container-number", "")
+            if not re.fullmatch(r"[1-9][0-9]*", number):
                 continue
-            prefix = "/" + predecessor[:12] + "_"
-            if not replacement.get("Name", "").startswith(prefix):
+            assert self.config is not None
+            custom = self.config["services"]["tailbale"].get("container_name")
+            expected = {custom: custom} if custom else {
+                f"{self.config['name']}{sep}tailbale{sep}{number}": f"tailbale{sep}{number}"
+                for sep in ("-", "_")
+            }
+            if name not in expected:
                 continue
-            name = replacement["Name"][len(prefix):]
+            predecessor = labels.get("com.docker.compose.replace", "")
+            # Older Compose recorded the full ID; newer versions record the
+            # custom name or service name and instance number.
+            by_id = re.fullmatch(r"[0-9a-f]{64}", predecessor) is not None and predecessor.startswith(prefix)
+            if not by_id and predecessor != expected[name]:
+                continue
             if len(containers) == 1:
                 self.run([*self.docker, "rename", replacement["Id"], name], 30)
                 return
             if len(containers) == 2 and any(
-                other["Id"] == predecessor and other["Name"] == "/" + name for other in containers
+                other["Id"].startswith(prefix) and (not by_id or other["Id"] == predecessor)
+                and other["Name"] == "/" + name for other in containers
             ):
                 self.run([*self.docker, "rm", replacement["Id"]], 30)
                 return
@@ -276,6 +290,13 @@ class Compose:
         if container["Config"]["Image"] != image or not self._has_data_bind(container, data):
             raise ValueError("The running Tailbale image or data bind does not match the Compose configuration")
         self._require_matching_config(container, image)
+        local = (data / "db" / "tailbale.db").stat()
+        mounted = self.run([
+            *self.docker, "exec", container["Id"], "python", "-c",
+            "import os; s = os.stat('/data/db/tailbale.db'); print(s.st_dev, s.st_ino)",
+        ], 20).strip()
+        if mounted != f"{local.st_dev} {local.st_ino}":
+            raise ValueError("The live database does not match the host backup source")
         return self.probe_version(container["Id"])
 
     def probe_version(self, container_id: str) -> str:
@@ -472,6 +493,8 @@ class Updater:
             raise ValueError("The queued release is not the latest official upgrade")
         self.phase("pulling", "Pulling the official immutable release image.")
         self.compose.pull(image)
+        if self.compose.running_version(prior, data) != current_version:
+            raise ValueError("The running deployment changed during the pull")
         self.phase("backing_up", "Saving an online SQLite backup before switching images.")
         backup = self.directory / "backups" / (self.state["id"] + ".db")
         backup_database(data / "db" / "tailbale.db", backup)

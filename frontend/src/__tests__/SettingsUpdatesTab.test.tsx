@@ -24,6 +24,7 @@ const check = async () => {
 }
 
 beforeEach(() => {
+  sessionStorage.clear()
   vi.useFakeTimers()
   vi.spyOn(api.updates, "status").mockResolvedValue(initial)
   vi.spyOn(api.updates, "release").mockResolvedValue(offer)
@@ -193,6 +194,48 @@ describe("Settings Updates tab", () => {
     await tick(2000)
     expect(screen.getByText("Queued — 1.2.0")).toBeInTheDocument()
     expect(screen.queryByText("Update request timed out")).not.toBeInTheDocument()
+  })
+
+  it.each([false, true])("retries the original submission after returning to the tab, timeout=%s", async (timeout) => {
+    const queue = vi.mocked(api.updates.queue)
+    if (timeout) queue.mockRejectedValueOnce(new Error("Update request timed out"))
+    else queue.mockReturnValueOnce(new Promise<UpdateJob>(() => {}))
+    const first = render(<UpdatesTab />)
+    await flush()
+    await check()
+    fireEvent.click(screen.getByRole("button", { name: "Update to 1.1.0" }))
+    await flush()
+    first.unmount()
+
+    const status = Promise.withResolvers<UpdateStatus>()
+    vi.mocked(api.updates.status).mockReturnValueOnce(status.promise)
+    render(<UpdatesTab />)
+    expect(screen.getByRole("button", { name: "Retry same request" })).toBeDisabled()
+    await act(async () => { status.resolve(initial) })
+    fireEvent.click(screen.getByRole("button", { name: "Retry same request" }))
+    await flush()
+    expect(queue).toHaveBeenCalledTimes(2)
+    expect(queue.mock.calls[1]).toEqual(queue.mock.calls[0])
+    expect(screen.getByText("Queued — 1.1.0")).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Retry same request" })).not.toBeInTheDocument()
+  })
+
+  it("refreshes and shows a competing job immediately on a queue conflict", async () => {
+    render(<UpdatesTab />)
+    await flush()
+    await check()
+    const competingStatus = Promise.withResolvers<UpdateStatus>()
+    vi.mocked(api.updates.status).mockReturnValueOnce(competingStatus.promise)
+    vi.mocked(api.updates.queue).mockRejectedValueOnce(new ApiResponseError(409, "Update status changed"))
+    fireEvent.click(screen.getByRole("button", { name: "Update to 1.1.0" }))
+    await flush()
+    expect(screen.getByRole("button", { name: "Queueing update..." })).toBeDisabled()
+    await act(async () => {
+      competingStatus.resolve({ ...initial, job: { ...queued, phase: "switching" } })
+    })
+    expect(screen.getByText("Restarting tailBale — 1.1.0")).toBeInTheDocument()
+    expect(screen.queryByText("Update status changed")).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Update to 1.1.0" })).toBeDisabled()
   })
 
   it("retries the same request after the host queue is briefly busy", async () => {
