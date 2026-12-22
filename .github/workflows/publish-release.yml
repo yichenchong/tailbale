@@ -125,8 +125,18 @@ jobs:
           BUILT: ${{ steps.release.outputs.build }}
         run: |
           release="$RUNNER_TEMP/tailbale-release.json"
+          manifest="$RUNNER_TEMP/tailbale-update.json"
           if [ "$BUILT" = true ] && jq -e '. != null and .draft == false' "$release" >/dev/null; then
-            gh release upload "v$VERSION" "$RUNNER_TEMP/tailbale-update.json" --repo "$GITHUB_REPOSITORY"
+            gh release upload "v$VERSION" "$manifest" --repo "$GITHUB_REPOSITORY"
+          elif [ "$BUILT" = false ] && jq -e '.draft == true' "$release" >/dev/null &&
+               jq -e --arg version "$VERSION" --arg safe "$ROLLBACK_SAFE_VERSION" \
+                 '.rollback_safe != ($version == $safe)' "$manifest" >/dev/null; then
+            # A staged draft can wait for visibility or manual intervention.
+            # Honor the current policy before first publication, not before staging.
+            jq --arg version "$VERSION" --arg safe "$ROLLBACK_SAFE_VERSION" \
+              '.rollback_safe = ($version == $safe)' "$manifest" > "$manifest.tmp"
+            mv "$manifest.tmp" "$manifest"
+            gh release upload "v$VERSION" "$manifest" --clobber --repo "$GITHUB_REPOSITORY"
           fi
 
           latest_file="$RUNNER_TEMP/tailbale-latest.json"

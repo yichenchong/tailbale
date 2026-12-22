@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, render, screen } from "@testing-library/react"
 import { api, type UpdateJob, type UpdateStatus } from "@/lib/api"
-import { UnauthorizedError } from "@/lib/api/core"
+import { ApiResponseError, UnauthorizedError } from "@/lib/api/core"
 import { UpdatesTab } from "@/pages/settings/UpdatesTab"
 
 const initial: UpdateStatus = {
@@ -11,6 +11,7 @@ const initial: UpdateStatus = {
   job: null,
 }
 const release = { version: "1.1.0", url: "https://github.com/yichenchong/tailbale/releases/tag/v1.1.0" }
+const offer = { current_version: initial.current_version, release }
 const queued: UpdateJob = {
   id: "update-1", version: "1.1.0", phase: "queued",
   message: "Waiting for host helper", updated_at: 100, recovery_required: false,
@@ -25,7 +26,7 @@ const check = async () => {
 beforeEach(() => {
   vi.useFakeTimers()
   vi.spyOn(api.updates, "status").mockResolvedValue(initial)
-  vi.spyOn(api.updates, "release").mockResolvedValue(release)
+  vi.spyOn(api.updates, "release").mockResolvedValue(offer)
   vi.spyOn(api.updates, "queue").mockResolvedValue(queued)
   vi.spyOn(window, "confirm").mockReturnValue(true)
 })
@@ -51,7 +52,7 @@ describe("Settings Updates tab", () => {
   })
 
   it("checks manually and explains when no newer release exists", async () => {
-    vi.mocked(api.updates.release).mockResolvedValue(null)
+    vi.mocked(api.updates.release).mockResolvedValue({ ...offer, release: null })
     render(<UpdatesTab />)
     await flush()
     expect(api.updates.release).not.toHaveBeenCalled()
@@ -187,6 +188,41 @@ describe("Settings Updates tab", () => {
     expect(screen.queryByText("Update request timed out")).not.toBeInTheDocument()
   })
 
+  it("can request the new release after a same-ID retry is rejected as obsolete", async () => {
+    render(<UpdatesTab />)
+    await flush()
+    await check()
+    vi.mocked(api.updates.queue).mockRejectedValueOnce(new Error("Connection interrupted"))
+    fireEvent.click(screen.getByRole("button", { name: "Update to 1.1.0" }))
+    await flush()
+    vi.mocked(api.updates.queue).mockRejectedValueOnce(new ApiResponseError(410, "Release changed"))
+    vi.mocked(api.updates.release).mockResolvedValueOnce({
+      ...offer, release: { version: "1.2.0", url: release.url.replace("1.1.0", "1.2.0") },
+    })
+    fireEvent.click(screen.getByRole("button", { name: "Retry same request" }))
+    await flush()
+    expect(screen.queryByRole("button", { name: "Retry same request" })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: "Update to 1.2.0" }))
+    await flush()
+    const [first, retry, newer] = vi.mocked(api.updates.queue).mock.calls
+    expect(retry).toEqual(first)
+    expect(newer[0]).toMatchObject({ version: "1.2.0", prior_job_id: null })
+    expect(newer[0].id).not.toBe(first[0].id)
+  })
+
+  it("refreshes the installed version before showing a release check served by a newer app", async () => {
+    const disabled = { ...initial, enabled: false }
+    vi.mocked(api.updates.status).mockResolvedValueOnce(disabled)
+      .mockResolvedValue({ ...disabled, current_version: "1.1.0" })
+    vi.mocked(api.updates.release).mockResolvedValue({ current_version: "1.1.0", release: null })
+    render(<UpdatesTab />)
+    await flush()
+    await check()
+    expect(screen.queryByText("1.0.0")).not.toBeInTheDocument()
+    expect(screen.getByText("1.1.0")).toBeInTheDocument()
+    expect(screen.getByText(/You’re up to date/)).toBeInTheDocument()
+  })
+
   it("offers sign-in instead of retrying an expired session", async () => {
     vi.mocked(api.updates.status).mockResolvedValueOnce({ ...initial, job: queued })
       .mockRejectedValue(new UnauthorizedError())
@@ -198,6 +234,13 @@ describe("Settings Updates tab", () => {
     expect(screen.queryByText(/Retrying automatically/)).not.toBeInTheDocument()
     await tick(15000)
     expect(api.updates.status).toHaveBeenCalledTimes(2)
+    vi.mocked(api.updates.status).mockResolvedValue({
+      ...initial, job: { ...queued, phase: "switching" },
+    })
+    fireEvent.click(screen.getByRole("button", { name: "Retry status" }))
+    await flush()
+    expect(screen.queryByRole("link", { name: "Sign in" })).not.toBeInTheDocument()
+    expect(screen.getByText("Restarting tailBale — 1.1.0")).toBeInTheDocument()
   })
 
   it("hides a previous offer if the recheck fails", async () => {
@@ -224,12 +267,12 @@ describe("Settings Updates tab", () => {
   it("does not show an obsolete release check after the running version changes", async () => {
     render(<UpdatesTab />)
     await flush()
-    const pending = Promise.withResolvers<typeof release>()
+    const pending = Promise.withResolvers<typeof offer>()
     vi.mocked(api.updates.release).mockReturnValueOnce(pending.promise)
     fireEvent.click(screen.getByRole("button", { name: "Check for updates" }))
     vi.mocked(api.updates.status).mockResolvedValue({ ...initial, current_version: "1.1.0" })
     await tick(15000)
-    await act(async () => { pending.resolve(release) })
+    await act(async () => { pending.resolve(offer) })
     expect(screen.getByText("1.1.0")).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Update to 1.1.0" })).not.toBeInTheDocument()
     expect(screen.queryByText(/You’re up to date/)).not.toBeInTheDocument()

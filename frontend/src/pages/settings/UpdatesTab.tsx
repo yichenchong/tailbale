@@ -62,17 +62,17 @@ export function UpdatesTab() {
     }
   }, [pollMs, queueing, refresh])
 
-  const releaseFetcher = useCallback(async () => ({
-    currentVersion: status?.current_version,
-    release: await api.updates.release(),
-  }), [status?.current_version])
+  const releaseFetcher = useCallback(() => api.updates.release(), [])
+  const onRelease = useCallback((result: Awaited<ReturnType<typeof api.updates.release>>) => {
+    if (result.current_version !== status?.current_version) void refresh({ background: true })
+  }, [status?.current_version, refresh])
   const {
     data: checked,
     loading: checking,
     error: checkError,
     refresh: checkRelease,
-  } = useResource(releaseFetcher, { immediate: false })
-  const currentCheck = !checkError && checked?.currentVersion === status?.current_version ? checked : null
+  } = useResource(releaseFetcher, { immediate: false, onData: onRelease })
+  const currentCheck = !checkError && checked?.current_version === status?.current_version ? checked : null
   const release = currentCheck?.release
   const canUpdate = !!status?.enabled && status.helper_online && !status.job?.recovery_required &&
     !active && !queueing && !error
@@ -101,8 +101,13 @@ export function UpdatesTab() {
     } catch (e) {
       if (!queueRequest.isCurrent(token)) return
       setSubmissionError(errorMessage(e, "Could not confirm the update request."))
-      const rejected = e instanceof ApiResponseError && [409, 415, 422].includes(e.status)
-      if (retry || !rejected) setPendingSubmission(submission)
+      if (e instanceof ApiResponseError && e.status === 410) {
+        setPendingSubmission(null)
+        void checkRelease()
+      } else {
+        const rejected = e instanceof ApiResponseError && [409, 415, 422].includes(e.status)
+        if (retry || !rejected) setPendingSubmission(submission)
+      }
     } finally {
       queueInFlight.current = false
       if (queueRequest.isCurrent(token)) setQueueing(false)
@@ -170,7 +175,8 @@ export function UpdatesTab() {
 
       {sessionExpired && (
         <p role="alert" className="rounded-md bg-amber-50 px-4 py-3 text-sm text-amber-900">
-          {sessionExpiredMessage} <a className="font-medium underline" href="/login">Sign in</a>
+          {sessionExpiredMessage} <a className="font-medium underline" href="/login">Sign in</a>{" "}
+          <button type="button" className="font-medium underline" onClick={() => { void refresh({ background: true }) }}>Retry status</button>
         </p>
       )}
       {error && !sessionExpired && (

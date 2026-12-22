@@ -16,6 +16,7 @@ frontend/dist
 **/data/
 **/.env
 **/.tailbale-image.env
+**/.tailbale-update/
 
 # VCS, agent tooling, docs — not needed in the image
 .git

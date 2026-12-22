@@ -29,8 +29,7 @@ jobs:
         id: source
         run: |
           git fetch origin main
-          if [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ] &&
-             ! git log -1 --format=%B | grep -F '[skip-version]' >/dev/null; then
+          if [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ]; then
             echo 'current=true' >> "$GITHUB_OUTPUT"
           fi
 
@@ -41,14 +40,16 @@ jobs:
           # Look at full commit messages since last version tag. `--oneline`
           # prefixes every subject with the SHA, which prevents anchored
           # conventional-commit patterns like `^feat` from ever matching.
-          # `|| true`: GitHub's bash runs with `set -o pipefail`, so `head`
-          # closing the pipe early could surface `git tag`'s SIGPIPE (141).
-          LAST_TAG=$(git tag --sort=-v:refname | head -n1 || true)
-          if [ -z "$LAST_TAG" ]; then
-            COMMITS=$(git log --format=%B)
-          else
-            COMMITS=$(git log --format=%B "$LAST_TAG"..HEAD)
+          LAST_TAG=$(git tag --merged HEAD --sort=-v:refname |
+            awk '/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ && !found { print; found=1 }')
+          RANGE=HEAD
+          if [ -n "$LAST_TAG" ]; then
+            RANGE="$LAST_TAG"..HEAD
           fi
+          # Skip marked commits, not the whole range: earlier commits may
+          # have been superseded before their own successful CI run finished.
+          COMMITS=$(git log --format=%B --fixed-strings --invert-grep --grep='[skip-version]' "$RANGE")
+          [ -n "$COMMITS" ] || exit 0
 
           # Determine bump type from conventional commit prefixes
           if echo "$COMMITS" | grep -qiE '(BREAKING CHANGE|^[a-z]+(\([^)]*\))?!:)'; then
@@ -60,7 +61,7 @@ jobs:
           fi
 
       - name: Bump version
-        if: steps.source.outputs.current == 'true'
+        if: steps.bump.outputs.type != ''
         id: version
         run: |
           CURRENT=$(cat VERSION | tr -d '[:space:]')
@@ -79,7 +80,7 @@ jobs:
           echo "version=$NEW" >> "$GITHUB_OUTPUT"
 
       - name: Commit and tag
-        if: steps.source.outputs.current == 'true'
+        if: steps.bump.outputs.type != ''
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

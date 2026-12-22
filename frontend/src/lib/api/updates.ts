@@ -23,6 +23,11 @@ export interface UpdateRelease {
   url: string
 }
 
+interface UpdateReleaseCheck {
+  current_version: string
+  release: UpdateRelease | null
+}
+
 export interface UpdateSubmission {
   id: string
   version: string
@@ -41,6 +46,6 @@ async function withDeadline<T>(request: (signal: AbortSignal) => Promise<T>): Pr
 
 export const updatesApi = {
   status: () => withDeadline((signal) => getSafe<UpdateStatus>("/updates", { signal })),
-  release: () => withDeadline((signal) => get<UpdateRelease | null>("/updates/release", { signal })),
+  release: () => withDeadline((signal) => get<UpdateReleaseCheck>("/updates/release", { signal })),
   queue: (submission: UpdateSubmission) => withDeadline((signal) => post<UpdateJob>("/updates", submission, { signal })),
 }

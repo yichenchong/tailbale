@@ -18,6 +18,7 @@ frontend/dist/
 data/
 .env
 .tailbale-image.env
+.tailbale-update/
 
 # IDE
 .vscode/

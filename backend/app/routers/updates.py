@@ -40,6 +40,11 @@ class AvailableRelease(BaseModel):
     url: str
 
 
+class ReleaseCheck(BaseModel):
+    current_version: str
+    release: AvailableRelease | None
+
+
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 
 
@@ -88,10 +93,13 @@ def update_status() -> UpdateStatus:
     )
 
 
-@router.get("/release", response_model=AvailableRelease | None)
-def available_release() -> AvailableRelease | None:
+@router.get("/release", response_model=ReleaseCheck)
+def available_release() -> ReleaseCheck:
     release = _get_newer_release()
-    return AvailableRelease(version=release.version, url=release.url) if release is not None else None
+    return ReleaseCheck(
+        current_version=__version__,
+        release=AvailableRelease(version=release.version, url=release.url) if release is not None else None,
+    )
 
 
 @router.post("", response_model=UpdateJob, status_code=202)
@@ -109,7 +117,7 @@ def queue_update(body: UpdateRequest, request: Request) -> UpdateJob:
         raise HTTPException(503, "The Tailbale host updater is offline")
     release = _get_newer_release()
     if release is None or body.version != release.version:
-        raise HTTPException(409, "Release changed or is no longer available; check for updates again")
+        raise HTTPException(410, "Release changed or is no longer available; check for updates again")
     try:
         with self_update.queue_lock(directory):
             previous_job = self_update.read_state(directory)
@@ -125,6 +133,8 @@ def queue_update(body: UpdateRequest, request: Request) -> UpdateJob:
                     raise HTTPException(409, "Resolve the previous update on the Docker host before trying again")
             if body.prior_job_id != (previous_job["id"] if previous_job is not None else None):
                 raise HTTPException(409, "Update status changed; check the current job before trying again")
+            if not self_update.helper_online(directory):
+                raise HTTPException(503, "The Tailbale host updater is offline")
             job = {
                 "id": body.id,
                 "from_version": __version__,

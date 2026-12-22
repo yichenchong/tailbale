@@ -231,8 +231,9 @@ installs continue to use their existing upgrade procedures.
 
 Use a trusted checkout in `/opt/tailbale`, writable only by trusted host
 administrators. Create a host `.env` there with your existing production
-settings, including the **same absolute** `HOST_DATA_DIR` and any `HOST_PORT`,
-`BIND_ADDR`, `PORT` or `DOCKER_SOCKET_PATH` overrides. Use the same Compose project
+settings, including the **same canonical, absolute** `HOST_DATA_DIR` (not a
+symlink) and any `HOST_PORT`, `BIND_ADDR`, `PORT` or `DOCKER_SOCKET_PATH`
+overrides. Use the same Compose project
 name as your running install (set `COMPOSE_PROJECT_NAME` in `.env` if customized).
 Before enabling in-app updates on **any existing install**, back up your
 deployment: the initial Compose cutover bypasses the update helper and its
@@ -272,7 +273,8 @@ upgrading updater tooling.
 In Tailbale, open **Settings → Updates**, check for a release, review the
 release notes and confirm the update. The helper pulls the exact published
 digest and takes a SQLite backup under `HOST_DATA_DIR/updates` before replacing
-only the orchestrator. Expect the admin UI to disconnect briefly. The job result
+only the orchestrator. Apply pending Compose changes separately before using
+the updater. Expect the admin UI to disconnect briefly. The job result
 persists across restarts. On failure, see
 `sudo journalctl -u tailbale-update.service`. Backups contain application data;
 keep the directory private and prune old backups according to your retention needs.
@@ -283,7 +285,10 @@ does not overwrite the live database with a backup. An incomplete switch or
 rollback can be retried after temporary Docker failures. If the job requires
 manual recovery, further in-app updates are blocked until it is resolved.
 Consult the release notes and the prior digest and backup path in
-`HOST_DATA_DIR/updates/job.json`. For a database restore:
+`HOST_DATA_DIR/updates/job.json`. If `HOST_DATA_DIR` has changed, the
+project's `.tailbale-update/active-queue` points to the original `updates`
+directory. Restore the original `HOST_DATA_DIR` and Compose settings before
+starting the recovered orchestrator. For a database restore:
 
 1. Stop **both** `tailbale-update.timer` and `tailbale-update.service`, then stop
    only the Compose `tailbale` service.

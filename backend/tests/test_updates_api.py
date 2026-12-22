@@ -30,7 +30,9 @@ def test_update_endpoints_require_login(auth_client):
 def test_update_status_and_queue_survive_a_restart(client, update_dir):
     self_update.touch_heartbeat(update_dir)
     available = client.get("/api/updates/release")
-    assert available.json() == {"version": RELEASE.version, "url": RELEASE.url}
+    assert available.json() == {
+        "current_version": "1.9.9", "release": {"version": RELEASE.version, "url": RELEASE.url},
+    }
     response = client.post("/api/updates", json=SUBMISSION)
     assert response.status_code == 202
     state = self_update.read_state(update_dir)
@@ -49,7 +51,7 @@ def test_update_requires_opt_in_online_helper_and_current_offer(client, update_d
     request = SUBMISSION
     assert client.post("/api/updates", json=request).status_code == 503
     self_update.touch_heartbeat(update_dir)
-    assert client.post("/api/updates", json=SUBMISSION | {"version": "1.9.8"}).status_code == 409
+    assert client.post("/api/updates", json=SUBMISSION | {"version": "1.9.8"}).status_code == 410
     with self_update.queue_lock(update_dir):
         assert client.post("/api/updates", json=request).status_code == 409
     assert self_update.read_state(update_dir) is None
@@ -58,9 +60,21 @@ def test_update_requires_opt_in_online_helper_and_current_offer(client, update_d
     assert client.get("/api/updates").json()["helper_online"] is False
 
 
+def test_update_cannot_queue_when_helper_stops_during_release_check(client, update_dir, monkeypatch):
+    self_update.touch_heartbeat(update_dir)
+
+    def fetch():
+        (update_dir / "heartbeat").unlink()
+        return RELEASE
+
+    monkeypatch.setattr(self_update, "fetch_release", fetch)
+    assert client.post("/api/updates", json=SUBMISSION).status_code == 503
+    assert self_update.read_state(update_dir) is None
+
+
 def test_release_check_hides_older_release_and_reports_network_error(client, update_dir, monkeypatch):
     monkeypatch.setattr(updates, "__version__", "1.10.1")
-    assert client.get("/api/updates/release").json() is None
+    assert client.get("/api/updates/release").json() == {"current_version": "1.10.1", "release": None}
 
     def unavailable():
         raise URLError("unavailable")

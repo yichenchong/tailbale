@@ -20,7 +20,7 @@ NEW = "ghcr.io/yichenchong/tailbale@sha256:" + "b" * 64
 @pytest.fixture
 def update(tmp_path, monkeypatch):
     project = tmp_path / "project"
-    project.mkdir()
+    (project / helper.HOST_STATE_DIR).mkdir(parents=True)
     directory = tmp_path / "data" / "updates"
     directory.mkdir(parents=True)
     helper.pin_image(project, OLD)
@@ -63,6 +63,11 @@ def update(tmp_path, monkeypatch):
                 raise ValueError("running image changed")
             return self.version
 
+        def require_recovery_target(self, candidate, prior, data):
+            assert data == directory.parent
+            if self.image not in {candidate, prior}:
+                raise ValueError("the deployment was replaced")
+
         def pull(self, image):
             assert image == NEW
             events.append("pull")
@@ -90,7 +95,7 @@ def update(tmp_path, monkeypatch):
     return SimpleNamespace(
         project=project, directory=directory, state=store, events=events,
         compose=compose, release=release,
-        run=lambda: helper.Updater(project, compose, directory).process(),
+        run=lambda: helper.Updater(project, compose, directory).process(directory.parent),
     )
 
 
@@ -273,6 +278,21 @@ def test_compose_refuses_non_absolute_data_bind(tmp_path, monkeypatch, mount):
         compose.freeze()
 
 
+def test_compose_rejects_symlinked_data_directory(tmp_path, monkeypatch):
+    helper.pin_image(tmp_path, OLD)
+    compose = helper.Compose(tmp_path)
+    data = tmp_path / "actual"
+    data.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(data, target_is_directory=True)
+    config = {"services": {"tailbale": {"image": OLD, "volumes": [
+        {"type": "bind", "source": str(alias), "target": "/data"},
+    ]}}}
+    monkeypatch.setattr(compose, "command", lambda *_args: json.dumps(config))
+    with pytest.raises(ValueError, match="canonical directory"):
+        compose.freeze()
+
+
 def test_compose_derives_data_source_from_resolved_configuration(tmp_path, monkeypatch):
     helper.pin_image(tmp_path, OLD)
     compose = helper.Compose(tmp_path)
@@ -328,7 +348,7 @@ def test_compose_uses_literal_dollars_for_host_paths_and_escapes_for_replay(tmp_
 def test_candidate_health_rejects_invalid_version_response(tmp_path, monkeypatch, body):
     compose = helper.Compose(tmp_path)
     monkeypatch.setattr(compose, "run", lambda *_args: body)
-    with pytest.raises(ValueError, match="invalid version response"):
+    with pytest.raises(helper.CandidateUnhealthy, match="invalid version response"):
         compose.probe_version("candidate")
 
 
@@ -397,6 +417,39 @@ def test_recovery_missing_backup_never_changes_pin_or_recreates(update):
     update.run()
     assert update.events == ["failed"]
     assert helper.read_pin(update.project) == NEW
+
+
+def test_interrupted_job_stays_in_original_queue_after_data_dir_change(update, tmp_path, monkeypatch):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    marker = update.project / helper.HOST_STATE_DIR / helper.ACTIVE_QUEUE_NAME
+
+    other = tmp_path / "other"
+    update.events.clear()
+    update.compose.interrupt = False
+    update.compose.deployment = "changed deployment"
+    monkeypatch.setattr(update.compose, "freeze", lambda: other, raising=False)
+
+    helper.run_queue(update.project, update.compose)
+    assert update.events == ["failed"]
+    assert marker.exists()
+    assert not (other / "updates" / "heartbeat").exists()
+    assert helper.read_pin(update.project) == NEW
+
+
+def test_recovery_does_not_replace_an_operator_supplied_image(update):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    update.compose.interrupt = False
+    update.compose.image = NEW[:-1] + "c"
+    update.events.clear()
+
+    update.run()
+
+    assert update.events == ["failed"]
+    assert update.compose.image == NEW[:-1] + "c"
 
 
 def test_recovery_refuses_changed_compose_deployment(update):
@@ -486,7 +539,9 @@ def test_running_version_ignores_oneoff_and_probes_inspected_service(tmp_path, m
     compose = helper.Compose(tmp_path)
     service = {
         "Id": "running",
-        "Config": {"Image": OLD, "Labels": {"com.docker.compose.oneoff": "False"}},
+        "Config": {"Image": OLD, "Labels": {
+            "com.docker.compose.oneoff": "False", "com.docker.compose.config-hash": "a" * 64,
+        }},
         "State": {"Running": True},
         "Mounts": [{"Source": str(tmp_path), "Destination": "/data", "Type": "bind"}],
     }
@@ -495,10 +550,15 @@ def test_running_version_ignores_oneoff_and_probes_inspected_service(tmp_path, m
     monkeypatch.setattr(compose, "run", lambda *_args: json.dumps([oneoff, service]))
     checked = []
     monkeypatch.setattr(compose, "probe_version", lambda container_id: checked.append(container_id) or "1.1.0")
+    monkeypatch.setattr(compose, "_service_hash", lambda _image: "a" * 64)
     assert compose.running_version(OLD, tmp_path) == "1.1.0"
     assert checked == ["running"]
     with pytest.raises(ValueError, match="data bind"):
         compose.running_version(OLD, tmp_path / "other")
+    service["Config"]["Labels"]["com.docker.compose.config-hash"] = "b" * 64
+    with pytest.raises(ValueError, match="live Compose configuration differs"):
+        compose.running_version(OLD, tmp_path)
+    assert checked == ["running"]
 
 
 @pytest.mark.parametrize("security", ["name=rootless", "name=userns"])
