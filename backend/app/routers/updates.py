@@ -116,17 +116,17 @@ def queue_update(body: UpdateRequest, request: Request) -> UpdateJob:
     if not self_update.helper_online(directory):
         raise HTTPException(503, "The Tailbale host updater is offline")
     release = _get_newer_release()
-    if release is None or body.version != release.version:
-        raise HTTPException(410, "Release changed or is no longer available; check for updates again")
     try:
         with self_update.queue_lock(directory):
             previous_job = self_update.read_state(directory)
+            if previous_job is not None and previous_job["id"] == body.id:
+                if previous_job["version"] != body.version:
+                    raise HTTPException(409, "Update request ID belongs to a different version")
+                fsync_directory_strict(directory)
+                return _public_job(previous_job)
+            if release is None or body.version != release.version:
+                raise HTTPException(410, "Release changed or is no longer available; check for updates again")
             if previous_job is not None:
-                if previous_job["id"] == body.id:
-                    if previous_job["version"] != body.version:
-                        raise HTTPException(409, "Update request ID belongs to a different version")
-                    fsync_directory_strict(directory)
-                    return _public_job(previous_job)
                 if previous_job["phase"] in self_update.ACTIVE_PHASES:
                     raise HTTPException(409, "A Tailbale update is already in progress")
                 if _recovery_required(previous_job):
@@ -149,5 +149,5 @@ def queue_update(body: UpdateRequest, request: Request) -> UpdateJob:
             fsync_directory_strict(directory.parent)
             self_update.write_state(directory, job)
     except BlockingIOError as exc:
-        raise HTTPException(409, "A Tailbale update is already in progress") from exc
+        raise HTTPException(503, "The host update queue is busy; retry this request shortly") from exc
     return _public_job(job)

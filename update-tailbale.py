@@ -41,11 +41,12 @@ ACTIVE_QUEUE_NAME = "active-queue"
 RECOVERY_ATTEMPTS = 3
 PROBE = """import json, os, urllib.request
 base = 'http://127.0.0.1:' + os.environ.get('PORT', '8080')
-with urllib.request.urlopen(base + '/api/health', timeout=5) as response:
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(base + '/api/health', timeout=5) as response:
     health = json.load(response)
 if health.get('status') != 'ok':
     raise RuntimeError('Application health check failed')
-with urllib.request.urlopen(base + '/api/version', timeout=5) as response:
+with opener.open(base + '/api/version', timeout=5) as response:
     print(json.dumps(json.load(response)))
 """
 
@@ -69,9 +70,12 @@ def backup_database(source: Path, destination: Path) -> None:
     """SQLite's online backup includes committed WAL data; never copy live files."""
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fsync_directory_strict(destination.parent.parent)
-    fd, name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
-    os.close(fd)
-    temporary = Path(name)
+    # The queue lock makes this staging name exclusive to the current job.
+    # A previous process may have died before cleaning it or its journal up.
+    temporary = destination.with_name(f".{destination.name}.tmp")
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        temporary.with_name(temporary.name + suffix).unlink(missing_ok=True)
+    os.close(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     deadline = time.monotonic() + 60
 
     def progress(_status: int, _remaining: int, _total: int) -> None:
@@ -192,15 +196,18 @@ class Compose:
         if any(option in {"name=userns", "name=rootless"} for option in (security or [])):
             raise ValueError("Host updates do not support rootless Docker or Docker user namespace remapping")
 
-    def container(self) -> dict | None:
+    def service_containers(self) -> list[dict]:
         identifiers = self.command(["ps", "--all", "--quiet", "tailbale"]).split()
         if not identifiers:
-            return None
+            return []
         inspected = json.loads(self.run([*self.docker, "inspect", *identifiers], 30))
-        services = [
+        return [
             item for item in inspected
             if item["Config"]["Labels"].get("com.docker.compose.oneoff", "").lower() == "false"
         ]
+
+    def container(self) -> dict | None:
+        services = self.service_containers()
         if len(services) > 1:
             raise ValueError("Expected at most one Tailbale service container")
         return services[0] if services else None
@@ -230,14 +237,37 @@ class Compose:
         if container["Config"]["Labels"].get("com.docker.compose.config-hash") != self._service_hash(image):
             raise ValueError("The live Compose configuration differs from disk; apply host changes separately")
 
-    def require_recovery_target(self, candidate: str, prior: str, data: Path) -> None:
-        container = self.container()
-        if container is None:
-            return  # the previous replacement may have stopped after removal
-        image = container["Config"]["Image"]
-        if image not in {candidate, prior} or not self._has_data_bind(container, data):
-            raise ValueError("The live deployment was replaced outside the updater")
-        self._require_matching_config(container, image)
+    def prepare_recovery_target(self, candidate: str, prior: str, data: Path) -> None:
+        containers = self.service_containers()
+        for container in containers:
+            image = container["Config"]["Image"]
+            if image not in {candidate, prior} or not self._has_data_bind(container, data):
+                raise ValueError("The live deployment was replaced outside the updater")
+            self._require_matching_config(container, image)
+
+        # Compose creates an unstarted temporary container, then stops and
+        # removes its predecessor, then renames and starts the replacement.
+        # Repair only a verified intermediate step of that sequence.
+        for replacement in containers:
+            if replacement["State"].get("Status") != "created":
+                continue
+            predecessor = replacement["Config"]["Labels"].get("com.docker.compose.replace", "")
+            if not re.fullmatch(r"[0-9a-f]{64}", predecessor):
+                continue
+            prefix = "/" + predecessor[:12] + "_"
+            if not replacement.get("Name", "").startswith(prefix):
+                continue
+            name = replacement["Name"][len(prefix):]
+            if len(containers) == 1:
+                self.run([*self.docker, "rename", replacement["Id"], name], 30)
+                return
+            if len(containers) == 2 and any(
+                other["Id"] == predecessor and other["Name"] == "/" + name for other in containers
+            ):
+                self.run([*self.docker, "rm", replacement["Id"]], 30)
+                return
+        if len(containers) > 1:
+            raise ValueError("Expected at most one Tailbale service container")
 
     def running_version(self, image: str, data: Path) -> str:
         container = self.container()
@@ -355,7 +385,7 @@ class Updater:
         image = self.state["prior_image"] if rolling_back else candidate
         version = self.state["from_version"] if rolling_back else self.state["version"]
         try:
-            self.compose.require_recovery_target(candidate, self.state["prior_image"], self.directory.parent)
+            self.compose.prepare_recovery_target(candidate, self.state["prior_image"], self.directory.parent)
         except (ValueError, KeyError):
             LOG.exception("The live deployment no longer matches update recovery")
             self._fail_recovery()

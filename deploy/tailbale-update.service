@@ -2,7 +2,6 @@
 Description=Process the Tailbale Compose update queue
 After=docker.service network-online.target
 Wants=network-online.target
-Requisite=docker.service
 
 [Service]
 Type=oneshot

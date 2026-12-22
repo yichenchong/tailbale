@@ -2,7 +2,11 @@
 import importlib.util
 import json
 import sqlite3
+import subprocess
+import sys
+import threading
 from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -63,7 +67,7 @@ def update(tmp_path, monkeypatch):
                 raise ValueError("running image changed")
             return self.version
 
-        def require_recovery_target(self, candidate, prior, data):
+        def prepare_recovery_target(self, candidate, prior, data):
             assert data == directory.parent
             if self.image not in {candidate, prior}:
                 raise ValueError("the deployment was replaced")
@@ -362,6 +366,8 @@ def test_updater_refuses_remote_docker_daemon(tmp_path, monkeypatch):
 def test_online_backup_failure_preserves_existing_backup_and_live_source(tmp_path):
     destination = tmp_path / "retained.db"
     destination.write_bytes(b"previous durable backup")
+    (tmp_path / ".retained.db.tmp").write_bytes(b"abandoned backup")
+    (tmp_path / ".retained.db.tmp-journal").write_bytes(b"abandoned journal")
     source = tmp_path / "missing.db"
     with pytest.raises(sqlite3.OperationalError):
         helper.backup_database(source, destination)
@@ -391,6 +397,28 @@ def test_health_gate_requires_exact_image_version_and_running_state(
     monkeypatch.setattr(helper.time, "sleep", lambda _seconds: None)
     with pytest.raises(helper.CandidateUnhealthy):
         compose.wait_healthy(NEW, "1.2.0", tmp_path)
+
+
+def test_version_and_health_probes_use_loopback_despite_environment_proxy(monkeypatch):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = {"/api/health": {"status": "ok"}, "/api/version": {"version": "1.2.0"}}[self.path]
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01))
+        thread.start()
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:0")
+        monkeypatch.setenv("no_proxy", "localhost")
+        monkeypatch.setenv("PORT", str(server.server_port))
+        try:
+            result = subprocess.check_output([sys.executable, "-c", helper.PROBE], timeout=5)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert json.loads(result) == {"version": "1.2.0"}
 
 
 def test_health_gate_accepts_exact_healthy_candidate(tmp_path, monkeypatch):
@@ -533,6 +561,55 @@ def test_queue_directory_sync_failure_prevents_rollout(update, monkeypatch):
     update.run()
     assert update.events == ["failed"]
     assert helper.read_pin(update.project) == OLD
+
+
+@pytest.mark.parametrize("phase,terminal", [("switching", "succeeded"), ("rolling_back", "rolled_back")])
+@pytest.mark.parametrize("layout", ["paired", "lone", "unrelated", "started"])
+def test_interrupted_compose_replacement_recovers(update, monkeypatch, phase, terminal, layout):
+    update.compose.interrupt = True
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    update.compose.interrupt = False
+    update.state["state"]["phase"] = phase
+    update.events.clear()
+
+    image, previous = (NEW, OLD) if phase == "switching" else (OLD, NEW)
+    name = "/test-tailbale-1"
+    predecessor = "a" * 64
+    mounts = [{"Type": "bind", "Destination": "/data", "Source": str(update.directory.parent)}]
+    replacement = {
+        "Id": "b" * 64, "Name": f"/{predecessor[:12]}_{name[1:]}", "Mounts": mounts,
+        "Config": {"Image": image, "Labels": {
+            "com.docker.compose.replace": predecessor, "com.docker.compose.config-hash": "matching",
+        }},
+        "State": {"Status": "created"},
+    }
+    incumbent = {
+        "Id": predecessor, "Name": name, "Mounts": mounts,
+        "Config": {"Image": previous, "Labels": {"com.docker.compose.config-hash": "matching"}},
+        "State": {"Status": "exited"},
+    }
+    compose = helper.Compose(update.project)
+    containers = [replacement] if layout == "lone" else [replacement, incumbent]
+    if layout == "unrelated":
+        replacement["Config"]["Labels"]["com.docker.compose.replace"] = "c" * 64
+    if layout == "started":
+        replacement["State"]["Status"] = "running"
+    monkeypatch.setattr(compose, "service_containers", lambda: containers)
+    monkeypatch.setattr(compose, "_service_hash", lambda _image: "matching")
+    monkeypatch.setattr(compose, "run", lambda args, _timeout: update.events.append(tuple(args)))
+    monkeypatch.setattr(update.compose, "prepare_recovery_target", compose.prepare_recovery_target)
+    update.run()
+
+    if layout in {"unrelated", "started"}:
+        assert update.events == ["failed"]
+        assert update.state["state"]["prior_image"] == OLD
+    else:
+        repair = ("docker", "rm", replacement["Id"]) if layout == "paired" else (
+            "docker", "rename", replacement["Id"], name[1:],
+        )
+        assert update.events[:2] == [repair, ("recreate", image)]
+        assert update.state["state"]["phase"] == terminal
 
 
 def test_running_version_ignores_oneoff_and_probes_inspected_service(tmp_path, monkeypatch):

@@ -25,7 +25,7 @@ services:
       - tailbale.main=true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:${PORT:-8080}/api/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://localhost:${PORT:-8080}/api/health')"]
       interval: 30s
       timeout: 5s
       retries: 3

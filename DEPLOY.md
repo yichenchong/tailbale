@@ -266,7 +266,10 @@ sudo systemctl enable --now tailbale-update.timer
 ```
 
 For a checkout elsewhere, adjust `WorkingDirectory` and `ExecStart` in the
-installed service. The helper is installed on the host and is not upgraded by
+installed service. If the daemon uses a non-default Docker context, configure
+`DOCKER_CONTEXT` in a drop-in for `tailbale-update.service`. The helper checks
+the daemon itself and does not start Docker if it is stopped.
+The helper is installed on the host and is not upgraded by
 the in-app flow; refresh it and the unit files from a trusted checkout when
 upgrading updater tooling.
 
@@ -314,8 +317,9 @@ For maintainers: the version workflow waits for CI on `main` and makes the
 GitHub release public only after the exact registry digest is anonymously
 readable. On the first run, make the newly created GHCR package public and
 retry publication of the staged draft. To retry an existing updater-capable tag
-(including one skipped by the publishing queue), run
-**Publish Tailbale image** with the corresponding version. Set repository
+(including one skipped by the publishing queue), run **Publish Tailbale image**
+with the corresponding version. Retries also require a version-only bump on
+`main` whose parent passed push CI. Set repository
 variable `TAILBALE_ROLLBACK_SAFE_VERSION` to that exact target version *before*
 publication only if rolling back from it to every supported earlier
 same-major version is safe with the updated database. Otherwise leave it unset.

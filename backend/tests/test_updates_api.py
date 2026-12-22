@@ -53,8 +53,11 @@ def test_update_requires_opt_in_online_helper_and_current_offer(client, update_d
     self_update.touch_heartbeat(update_dir)
     assert client.post("/api/updates", json=SUBMISSION | {"version": "1.9.8"}).status_code == 410
     with self_update.queue_lock(update_dir):
-        assert client.post("/api/updates", json=request).status_code == 409
+        response = client.post("/api/updates", json=request)
+        assert response.status_code == 503
+        assert "queue is busy" in response.json()["detail"]
     assert self_update.read_state(update_dir) is None
+    assert client.post("/api/updates", json=request).json()["id"] == request["id"]
     monkeypatch.setattr(settings, "self_update_enabled", False)
     assert client.post("/api/updates", json=request).status_code == 409
     assert client.get("/api/updates").json()["helper_online"] is False
@@ -123,6 +126,22 @@ def test_retried_submission_cannot_create_a_second_job(client, update_dir):
     self_update.write_state(update_dir, self_update.read_state(update_dir) | {"phase": "rolled_back"})
     assert client.post("/api/updates", json=SUBMISSION).status_code == 409
     assert self_update.read_state(update_dir)["id"] == later["id"]
+
+
+def test_retry_acknowledges_job_committed_while_release_changes(client, update_dir, monkeypatch):
+    self_update.touch_heartbeat(update_dir)
+
+    def publish_newer_release():
+        self_update.write_state(update_dir, {
+            "id": SUBMISSION["id"], "version": RELEASE.version, "from_version": "1.9.9",
+            "digest": RELEASE.digest, "phase": "queued", "message": "Accepted by original request",
+        })
+        return self_update.Release("1.11.0", "sha256:" + "b" * 64, False)
+
+    monkeypatch.setattr(self_update, "fetch_release", publish_newer_release)
+    response = client.post("/api/updates", json=SUBMISSION)
+    assert response.status_code == 202
+    assert response.json()["message"] == "Accepted by original request"
 
 
 def test_queue_syncs_parent_before_publishing_first_job(client, update_dir, monkeypatch):

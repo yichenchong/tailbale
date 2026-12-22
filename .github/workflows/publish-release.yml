@@ -16,6 +16,7 @@ on:
         required: true
 
 permissions:
+  actions: read
   contents: write
   packages: write
 
@@ -43,7 +44,21 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/v${{ inputs.version }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: Require a version-only bump of tested main source
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          read -r _ parent extra <<< "$(git rev-list --parents -n 1 HEAD)"
+          [[ -n "$parent" && -z "$extra" ]]
+          test "$(git diff --name-only "$parent" HEAD)" = VERSION
+          tested=$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&head_sha=$parent" \
+            --jq .total_count)
+          if ! [ "$tested" -gt 0 ]; then
+            echo "The source commit has no successful push CI run on main." >&2
+            exit 1
+          fi
       - name: Check release source and publication status
         id: release
         run: |
@@ -59,14 +74,17 @@ jobs:
             echo "Refusing to publish an updater asset on a prerelease" >&2
             exit 1
           fi
-          asset_id=$(jq -r '.assets[]? | select(.name == "tailbale-update.json" and .state != "uploaded") | .id' "$release")
-          if [ -n "$asset_id" ]; then
+          while read -r asset_id; do
             gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
-          fi
-          uploaded=$(jq -r '.assets[]? | select(.name == "tailbale-update.json" and .state == "uploaded") | .id' "$release")
-          if [ -n "$uploaded" ]; then
+          done < <(jq -r '.assets[]? | select(.name == "tailbale-update.json" and .state != "uploaded") | .id' "$release")
+          asset=$(jq -r '
+            [.assets[]? | select(.state == "uploaded") | .name] as $names |
+            if $names | index("tailbale-update.json") then "tailbale-update.json"
+            elif .draft and ($names | index("tailbale-staged-update.json")) then "tailbale-staged-update.json"
+            else "" end' "$release")
+          if [ -n "$asset" ]; then
             gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" \
-              --pattern tailbale-update.json --dir "$RUNNER_TEMP"
+              --pattern "$asset" --output "$RUNNER_TEMP/tailbale-update.json"
             echo 'build=false' >> "$GITHUB_OUTPUT"
           else
             echo 'build=true' >> "$GITHUB_OUTPUT"
@@ -128,15 +146,27 @@ jobs:
           manifest="$RUNNER_TEMP/tailbale-update.json"
           if [ "$BUILT" = true ] && jq -e '. != null and .draft == false' "$release" >/dev/null; then
             gh release upload "v$VERSION" "$manifest" --repo "$GITHUB_REPOSITORY"
-          elif [ "$BUILT" = false ] && jq -e '.draft == true' "$release" >/dev/null &&
-               jq -e --arg version "$VERSION" --arg safe "$ROLLBACK_SAFE_VERSION" \
-                 '.rollback_safe != ($version == $safe)' "$manifest" >/dev/null; then
-            # A staged draft can wait for visibility or manual intervention.
-            # Honor the current policy before first publication, not before staging.
-            jq --arg version "$VERSION" --arg safe "$ROLLBACK_SAFE_VERSION" \
-              '.rollback_safe = ($version == $safe)' "$manifest" > "$manifest.tmp"
-            mv "$manifest.tmp" "$manifest"
-            gh release upload "v$VERSION" "$manifest" --clobber --repo "$GITHUB_REPOSITORY"
+          elif [ "$BUILT" = false ] && jq -e '.draft == true' "$release" >/dev/null; then
+            assets="repos/$GITHUB_REPOSITORY/releases/assets"
+            final=$(jq -r '.assets[]? | select(.name == "tailbale-update.json" and .state == "uploaded") | .id' "$release")
+            staged=$(jq -r '.assets[]? | select(.name == "tailbale-staged-update.json" and .state == "uploaded") | .id' "$release")
+            if [ -z "$final" ] || jq -e --arg version "$VERSION" --arg safe "$ROLLBACK_SAFE_VERSION" \
+                '.rollback_safe != ($version == $safe)' "$manifest" >/dev/null; then
+              # Keep the original digest on the draft even if upload fails.
+              if [ -n "$final" ] && [ -z "$staged" ]; then
+                gh api --method PATCH "$assets/$final" -f name=tailbale-staged-update.json >/dev/null
+                staged="$final"
+              elif [ -n "$final" ]; then
+                gh api --method DELETE "$assets/$final"
+              fi
+              jq --arg version "$VERSION" --arg safe "$ROLLBACK_SAFE_VERSION" \
+                '.rollback_safe = ($version == $safe)' "$manifest" > "$manifest.tmp"
+              mv "$manifest.tmp" "$manifest"
+              gh release upload "v$VERSION" "$manifest" --repo "$GITHUB_REPOSITORY"
+            fi
+            if [ -n "$staged" ]; then
+              gh api --method DELETE "$assets/$staged"
+            fi
           fi
 
           latest_file="$RUNNER_TEMP/tailbale-latest.json"

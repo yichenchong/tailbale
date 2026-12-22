@@ -51,15 +51,22 @@ describe("Settings Updates tab", () => {
     expect(screen.getByRole("button", { name: "Update to 1.1.0" })).toBeDisabled()
   })
 
-  it("checks manually and explains when no newer release exists", async () => {
-    vi.mocked(api.updates.release).mockResolvedValue({ ...offer, release: null })
+  it.each([
+    { result: release, message: "Version 1.1.0 is available." },
+    { result: null, message: "You’re up to date. No newer release is available." },
+  ])("announces $message without moving focus", async ({ result, message }) => {
+    const reply = Promise.withResolvers<{ current_version: string; release: typeof release | null }>()
+    vi.mocked(api.updates.release).mockReturnValue(reply.promise)
     render(<UpdatesTab />)
     await flush()
-    expect(api.updates.release).not.toHaveBeenCalled()
-    await check()
-    expect(screen.getByText(/You’re up to date/)).toBeInTheDocument()
-    expect(screen.queryByRole("link", { name: "Release notes" })).not.toBeInTheDocument()
-    expect(api.updates.queue).not.toHaveBeenCalled()
+    const status = screen.getByRole("status")
+    const button = screen.getByRole("button", { name: "Check for updates" })
+    button.focus()
+    fireEvent.click(button)
+    expect(button).toHaveFocus()
+    await act(async () => { reply.resolve({ ...offer, release: result }) })
+    expect(status).toHaveTextContent(message)
+    expect(button).toHaveFocus()
   })
 
   it("prevents installation while the host helper is offline", async () => {
@@ -186,6 +193,21 @@ describe("Settings Updates tab", () => {
     await tick(2000)
     expect(screen.getByText("Queued — 1.2.0")).toBeInTheDocument()
     expect(screen.queryByText("Update request timed out")).not.toBeInTheDocument()
+  })
+
+  it("retries the same request after the host queue is briefly busy", async () => {
+    render(<UpdatesTab />)
+    await flush()
+    await check()
+    const queue = vi.mocked(api.updates.queue)
+    queue.mockRejectedValueOnce(new ApiResponseError(503, "The host update queue is busy"))
+    fireEvent.click(screen.getByRole("button", { name: "Update to 1.1.0" }))
+    await flush()
+    fireEvent.click(screen.getByRole("button", { name: "Retry same request" }))
+    await flush()
+    expect(queue).toHaveBeenCalledTimes(2)
+    expect(queue.mock.calls[1]).toEqual(queue.mock.calls[0])
+    expect(screen.getByText("Queued — 1.1.0")).toBeInTheDocument()
   })
 
   it("can request the new release after a same-ID retry is rejected as obsolete", async () => {

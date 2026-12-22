@@ -138,18 +138,21 @@ export function UpdatesTab() {
       <div className="rounded-md border border-zinc-200 p-4">
         <button
           type="button"
-          onClick={() => { void checkRelease() }}
-          disabled={!status || checking || active || queueing || !!error}
+          onClick={() => { if (!checking) void checkRelease() }}
+          disabled={!status || active || queueing || !!error}
+          aria-disabled={checking}
           aria-busy={checking}
-          className="inline-flex items-center gap-2 rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+          className="inline-flex items-center gap-2 rounded-md border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 aria-disabled:opacity-50"
         >
           {checking && <Loader2 className="h-4 w-4 animate-spin" />}
           {checking ? "Checking..." : "Check for updates"}
         </button>
-        {!checking && currentCheck && !release && <p role="status" className="mt-3 text-sm text-zinc-600">You’re up to date. No newer release is available.</p>}
+        <p role="status" className={!checking && currentCheck ? "mt-3 text-sm text-zinc-600" : "sr-only"}>
+          {!checking && currentCheck && (release ? `Version ${release.version} is available.` : "You’re up to date. No newer release is available.")}
+        </p>
         {!checking && release && (
           <div className="mt-3 space-y-3 text-sm">
-            <p>Version {release.version} is available. <a className="text-blue-700 underline" href={release.url} target="_blank" rel="noreferrer">Release notes</a></p>
+            <p><a className="text-blue-700 underline" href={release.url} target="_blank" rel="noreferrer">Release notes</a></p>
             <p className="text-zinc-500">Updating restarts tailBale. This page reconnects automatically; existing edge services keep running.</p>
             <button
               type="button"
