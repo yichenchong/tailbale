@@ -1,0 +1,278 @@
+name: Publish Tailbale image
+
+# Bot-created tags do not trigger another workflow via GITHUB_TOKEN. The
+# version bump calls this directly; dispatch can retry publication of a tag.
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        type: string
+        description: Existing version to publish (for example 1.3.0)
+        required: true
+      bootstrap_first_package:
+        type: boolean
+        description: Confirmed in the owner account that no Tailbale GHCR package exists
+        default: false
+
+permissions:
+  actions: read
+  contents: write
+  packages: write
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  # Serialize promotion of the public "latest" release across versions.
+  group: publish-tailbale
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'yichenchong/tailbale'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      IMAGE: ghcr.io/yichenchong/tailbale
+      ROLLBACK_SAFE_VERSION: ${{ vars.TAILBALE_ROLLBACK_SAFE_VERSION }}
+      GH_TOKEN: ${{ github.token }}
+      BOOTSTRAP: ${{ inputs.bootstrap_first_package == true }}
+      INDEX_TYPES: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json
+    steps:
+      - name: Validate release version
+        run: '[[ "$VERSION" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]'
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v${{ inputs.version }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a version-only bump of tested main source
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          read -r _ parent extra <<< "$(git rev-list --parents -n 1 HEAD)"
+          [[ -n "$parent" && -z "$extra" ]]
+          test "$(git diff --name-only "$parent" HEAD)" = VERSION
+          tested=$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&head_sha=$parent" \
+            --jq .total_count)
+          if ! [ "$tested" -gt 0 ]; then
+            echo "The source commit has no successful push CI run on main." >&2
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/verify-tailbale-tag" <<'SH'
+          set -euo pipefail
+          refs=$(git ls-remote --exit-code origin "refs/tags/v$VERSION" "refs/tags/v$VERSION^{}")
+          commit=$(awk '$2 ~ /\^\{\}$/ { peeled=$1 } $2 !~ /\^\{\}$/ { direct=$1 }
+            END { print (peeled ? peeled : direct) }' <<< "$refs")
+          if [ "$commit" != "$(git rev-parse HEAD)" ]; then
+            echo "The release tag no longer points at the staged image source." >&2
+            exit 1
+          fi
+          SH
+          bash "$RUNNER_TEMP/verify-tailbale-tag"
+      - name: Check release source and publication status
+        id: release
+        run: |
+          test "$(cat VERSION)" = "$VERSION"
+          test -f docker-compose.update.yml
+          test -f backend/app/routers/updates.py
+          release="$RUNNER_TEMP/tailbale-release.json"
+          # The by-tag endpoint can omit drafts. List releases authenticated,
+          # including drafts, and fail closed on API errors.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"v$VERSION\")" | jq -s '.[0] // null' > "$release"
+          if jq -e '.prerelease == true' "$release" >/dev/null; then
+            echo "Refusing to publish an updater asset on a prerelease" >&2
+            exit 1
+          fi
+          while read -r asset_id; do
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+          done < <(jq -r '.assets[]? | select(.name == "tailbale-update.json" and .state != "uploaded") | .id' "$release")
+          asset=$(jq -r '
+            [.assets[]? | select(.state == "uploaded") | .name] as $names |
+            if $names | index("tailbale-update.json") then "tailbale-update.json"
+            elif .draft and ($names | index("tailbale-staged-update.json")) then "tailbale-staged-update.json"
+            else "" end' "$release")
+          if [ -n "$asset" ]; then
+            gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$asset" --output "$RUNNER_TEMP/tailbale-update.json"
+            manifest="$RUNNER_TEMP/tailbale-update.json"
+            if jq -e --arg revision "$(git rev-parse HEAD)" '.revision == $revision' "$manifest" >/dev/null; then
+              echo 'staged=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # A draft can be restaged if a maintainer corrected its Git tag.
+            # A published manifest is never silently replaced.
+            jq -e '.draft == true' "$release" >/dev/null
+            bash "$RUNNER_TEMP/verify-tailbale-tag"
+            while read -r asset_id; do
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+            done < <(jq -r '.assets[]? | select(.state == "uploaded" and
+              (.name == "tailbale-update.json" or .name == "tailbale-staged-update.json")) | .id' "$release")
+          fi
+          echo 'staged=false' >> "$GITHUB_OUTPUT"
+      - name: Recover an already pushed version
+        id: registry
+        if: steps.release.outputs.staged == 'false'
+        run: |
+          revision=$(git rev-parse HEAD)
+          staging_tag="v$VERSION-$revision"
+          repository="${IMAGE#ghcr.io/}"
+          bootstrap_if_absent() {
+            if [ "$BOOTSTRAP" = true ] && jq -e '. == null' "$RUNNER_TEMP/tailbale-release.json" >/dev/null; then
+              local package
+              package=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' \
+                --header "Authorization: Bearer $GH_TOKEN" \
+                "$GITHUB_API_URL/users/$GITHUB_REPOSITORY_OWNER/packages/container/tailbale")
+              if [ "$package" = 404 ]; then
+                echo 'build=true' >> "$GITHUB_OUTPUT"
+                return 0
+              fi
+            fi
+            echo "GHCR denied access. Check package permissions, or confirm absence before bootstrapping the first package." >&2
+            return 1
+          }
+          token_file="$RUNNER_TEMP/tailbale-registry-token.json"
+          token_status=$(curl --silent --show-error --max-time 30 --get \
+            --output "$token_file" --write-out '%{http_code}' \
+            --user "$GITHUB_ACTOR:$GH_TOKEN" --data-urlencode "service=ghcr.io" \
+            --data-urlencode "scope=repository:$repository:pull,push" https://ghcr.io/token)
+          case "$token_status" in
+            200) token=$(jq -er .token "$token_file") ;;
+            401|403) bootstrap_if_absent; exit 0 ;;
+            *) echo "Could not authenticate to GHCR (HTTP $token_status)" >&2; exit 1 ;;
+          esac
+          index="$RUNNER_TEMP/tailbale-index.json"
+          status=$(curl --silent --show-error --max-time 30 --output "$index" --write-out '%{http_code}' \
+            --header "Authorization: Bearer $token" --header "Accept: $INDEX_TYPES" \
+            "https://ghcr.io/v2/$repository/manifests/$staging_tag")
+          case "$status" in
+            200)
+              jq -e --arg revision "$revision" \
+                '.annotations["org.opencontainers.image.revision"] == $revision' "$index" >/dev/null
+              read -r hash _ < <(sha256sum "$index")
+              printf 'sha256:%s\n' "$hash" > "$RUNNER_TEMP/tailbale-digest"
+              echo 'build=false' >> "$GITHUB_OUTPUT"
+              ;;
+            404) echo 'build=true' >> "$GITHUB_OUTPUT" ;;
+            401|403) bootstrap_if_absent ;;
+            *) echo "Could not read the versioned registry image (HTTP $status)" >&2; exit 1 ;;
+          esac
+      - uses: docker/setup-qemu-action@v3
+        if: steps.registry.outputs.build == 'true'
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+        if: steps.registry.outputs.build == 'true'
+      - name: Build and stage the versioned image
+        if: steps.registry.outputs.build == 'true'
+        run: |
+          revision=$(git rev-parse HEAD)
+          staging_tag="v$VERSION-$revision"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --annotation "index:org.opencontainers.image.revision=$revision" \
+            --tag "$IMAGE:$staging_tag" --metadata-file "$RUNNER_TEMP/tailbale-image.json" --push .
+          jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' \
+            "$RUNNER_TEMP/tailbale-image.json" > "$RUNNER_TEMP/tailbale-digest"
+      - name: Prepare update manifest
+        if: steps.release.outputs.staged == 'false'
+        run: |
+          bash "$RUNNER_TEMP/verify-tailbale-tag"
+          digest=$(cat "$RUNNER_TEMP/tailbale-digest")
+          jq -n --arg version "$VERSION" --arg digest "$digest" --arg safe "$ROLLBACK_SAFE_VERSION" \
+            --arg revision "$(git rev-parse HEAD)" \
+            '{version: $version, digest: $digest, revision: $revision, rollback_safe: ($version == $safe)}' \
+            > "$RUNNER_TEMP/tailbale-update.json"
+          release="$RUNNER_TEMP/tailbale-release.json"
+          if jq -e '. == null' "$release" >/dev/null; then
+            gh release create "v$VERSION" --draft --verify-tag --title "Tailbale $VERSION" \
+              --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi
+          # Keep the digest on the draft so a visibility change or retry does
+          # not have to rebuild or move the versioned image tag.
+          if jq -e '. == null or .draft == true' "$release" >/dev/null; then
+            gh release upload "v$VERSION" "$RUNNER_TEMP/tailbale-update.json" --repo "$GITHUB_REPOSITORY"
+          fi
+
+      - name: Pull both platforms anonymously by digest
+        run: |
+          digest=$(jq -er --arg version "$VERSION" --arg revision "$(git rev-parse HEAD)" \
+            'select(.version == $version and .revision == $revision and (.rollback_safe | type == "boolean")) |
+             .digest | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/tailbale-update.json")
+          anonymous=$(mktemp -d)
+          trap 'rm -rf "$anonymous"' EXIT
+          # An empty Docker config ignores the login used for staging.
+          for arch in amd64 arm64; do
+            if ! timeout 5m docker --config "$anonymous" pull --platform "linux/$arch" "$IMAGE@$digest"; then
+              echo "Could not pull linux/$arch anonymously. Check package visibility and image contents before retrying." >&2
+              exit 1
+            fi
+          done
+
+      - name: Tag the verified digest with the release version
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          bash "$RUNNER_TEMP/verify-tailbale-tag"
+          digest=$(jq -er .digest "$RUNNER_TEMP/tailbale-update.json")
+          docker buildx imagetools create --tag "$IMAGE:v$VERSION" "$IMAGE@$digest"
+
+      - name: Publish release without moving latest backward
+        env:
+          STAGED: ${{ steps.release.outputs.staged }}
+        run: |
+          bash "$RUNNER_TEMP/verify-tailbale-tag"
+          release="$RUNNER_TEMP/tailbale-release.json"
+          manifest="$RUNNER_TEMP/tailbale-update.json"
+          if [ "$STAGED" = false ] && jq -e '. != null and .draft == false' "$release" >/dev/null; then
+            gh release upload "v$VERSION" "$manifest" --repo "$GITHUB_REPOSITORY"
+          elif [ "$STAGED" = true ] && jq -e '.draft == true' "$release" >/dev/null; then
+            assets="repos/$GITHUB_REPOSITORY/releases/assets"
+            final=$(jq -r '.assets[]? | select(.name == "tailbale-update.json" and .state == "uploaded") | .id' "$release")
+            staged=$(jq -r '.assets[]? | select(.name == "tailbale-staged-update.json" and .state == "uploaded") | .id' "$release")
+            if [ -z "$final" ] || jq -e --arg version "$VERSION" --arg safe "$ROLLBACK_SAFE_VERSION" \
+                '.rollback_safe != ($version == $safe)' "$manifest" >/dev/null; then
+              # Keep the original digest on the draft even if upload fails.
+              if [ -n "$final" ] && [ -z "$staged" ]; then
+                gh api --method PATCH "$assets/$final" -f name=tailbale-staged-update.json >/dev/null
+                staged="$final"
+              elif [ -n "$final" ]; then
+                gh api --method DELETE "$assets/$final"
+              fi
+              jq --arg version "$VERSION" --arg safe "$ROLLBACK_SAFE_VERSION" \
+                '.rollback_safe = ($version == $safe)' "$manifest" > "$manifest.tmp"
+              mv "$manifest.tmp" "$manifest"
+              gh release upload "v$VERSION" "$manifest" --repo "$GITHUB_REPOSITORY"
+            fi
+            if [ -n "$staged" ]; then
+              gh api --method DELETE "$assets/$staged"
+            fi
+          fi
+
+          latest_file="$RUNNER_TEMP/tailbale-latest.json"
+          status=$(curl --silent --show-error --max-time 30 --output "$latest_file" \
+            --write-out '%{http_code}' --header "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/latest")
+          case "$status" in
+            200) latest=$(jq -er .tag_name "$latest_file") ;;
+            404) latest= ;;
+            *) echo "Could not read the latest release (HTTP $status)" >&2; exit 1 ;;
+          esac
+
+          latest_flag=false
+          if [ -z "$latest" ] || [ "$latest" = "v$VERSION" ] ||
+             [ "$(printf '%s\n' "$latest" "v$VERSION" | sort -V | tail -n 1)" = "v$VERSION" ]; then
+            latest_flag=true
+          fi
+          if jq -e '. == null or .draft == true' "$release" >/dev/null || [ "$latest_flag" = true ]; then
+            bash "$RUNNER_TEMP/verify-tailbale-tag"
+            gh release edit "v$VERSION" --draft=false --latest="$latest_flag" --repo "$GITHUB_REPOSITORY"
+          fi

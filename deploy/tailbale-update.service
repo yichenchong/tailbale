@@ -1,0 +1,15 @@
+[Unit]
+Description=Process the Tailbale Compose update queue
+After=docker.service network-online.target
+PartOf=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/tailbale
+Environment=DOCKER_SERVICE=docker.service
+Environment=DOCKER_CONTEXT=default
+ExecCondition=/usr/bin/systemctl --quiet is-active ${DOCKER_SERVICE}
+ExecStart=/usr/bin/python3 /opt/tailbale/update-tailbale.py --project-dir /opt/tailbale
+UMask=0077
+TimeoutStartSec=20min

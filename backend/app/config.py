@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     # If unset, defaults to data_dir (fine for non-containerised installs).
     host_data_dir: Path | None = None
 
+    # Only the updater-enabled Compose deployment sets this.
+    self_update_enabled: bool = False
+
     # Auth
     jwt_secret: str = ""  # Auto-generated on first run; see _load_or_create_jwt_secret
     # ge=1: a 0/negative expiry makes every issued token already-expired on

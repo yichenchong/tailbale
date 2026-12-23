@@ -1,7 +1,9 @@
 name: Auto Version Bump
 
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
 
 permissions:
@@ -10,28 +12,59 @@ permissions:
 jobs:
   bump:
     runs-on: ubuntu-latest
-    # Skip if the commit was made by this workflow (prevent infinite loop)
-    if: "!contains(github.event.head_commit.message, '[skip-version]')"
+    outputs:
+      version: ${{ steps.version.outputs.version || steps.source.outputs.version }}
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Find current source or its existing version bump
+        id: source
+        run: |
+          git fetch --tags origin main
+          source=$(git rev-parse HEAD)
+          main=$(git rev-parse FETCH_HEAD)
+          if [ "$source" = "$main" ]; then
+            echo 'current=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # A full rerun after publication failed should reuse the atomic bump
+          # attached to this exact CI source, even if main has advanced since.
+          bump=$(git rev-list --ancestry-path --first-parent --reverse "$source..$main" | sed -n '1p')
+          [ -n "$bump" ] || exit 0
+          [[ "$(git rev-list --parents -n 1 "$bump")" == "$bump $source" ]] || exit 0
+          [ "$(git diff --name-only "$source" "$bump")" = VERSION ] || exit 0
+          version=$(git show "$bump:VERSION")
+          [[ "$version" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || exit 0
+          [ "$(git log -1 --format=%s "$bump")" = "chore: bump version to $version [skip-version]" ] || exit 0
+          [ "$(git rev-parse --verify "refs/tags/v$version^{commit}" 2>/dev/null)" = "$bump" ] || exit 0
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
       - name: Determine bump type from commit messages
+        if: steps.source.outputs.current == 'true'
         id: bump
         run: |
           # Look at full commit messages since last version tag. `--oneline`
           # prefixes every subject with the SHA, which prevents anchored
           # conventional-commit patterns like `^feat` from ever matching.
-          # `|| true`: GitHub's bash runs with `set -o pipefail`, so `head`
-          # closing the pipe early could surface `git tag`'s SIGPIPE (141).
-          LAST_TAG=$(git tag --sort=-v:refname | head -n1 || true)
-          if [ -z "$LAST_TAG" ]; then
-            COMMITS=$(git log --format=%B)
-          else
-            COMMITS=$(git log --format=%B "$LAST_TAG"..HEAD)
+          LAST_TAG=$(git tag --merged HEAD --sort=-v:refname |
+            awk '/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ && !found { print; found=1 }')
+          RANGE=HEAD
+          if [ -n "$LAST_TAG" ]; then
+            RANGE="$LAST_TAG"..HEAD
           fi
+          # Skip marked commits, not the whole range: earlier commits may
+          # have been superseded before their own successful CI run finished.
+          COMMITS=$(git log --format=%B --fixed-strings --invert-grep --grep='[skip-version]' "$RANGE")
+          [ -n "$COMMITS" ] || exit 0
 
           # Determine bump type from conventional commit prefixes
           if echo "$COMMITS" | grep -qiE '(BREAKING CHANGE|^[a-z]+(\([^)]*\))?!:)'; then
@@ -43,6 +76,8 @@ jobs:
           fi
 
       - name: Bump version
+        if: steps.bump.outputs.type != ''
+        id: version
         run: |
           CURRENT=$(cat VERSION | tr -d '[:space:]')
           IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
@@ -57,12 +92,25 @@ jobs:
           echo "$NEW" > VERSION
           echo "New version: $NEW"
           echo "VERSION=$NEW" >> "$GITHUB_ENV"
+          echo "version=$NEW" >> "$GITHUB_OUTPUT"
 
       - name: Commit and tag
+        if: steps.bump.outputs.type != ''
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add VERSION
           git commit -m "chore: bump version to $VERSION [skip-version]"
           git tag "v$VERSION"
-          git push origin main --tags
+          git push --atomic origin HEAD:main "refs/tags/v$VERSION"
+
+  publish:
+    needs: bump
+    if: needs.bump.outputs.version != ''
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    uses: ./.github/workflows/publish-release.yml
+    with:
+      version: ${{ needs.bump.outputs.version }}

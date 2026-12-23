@@ -24,6 +24,12 @@ export class UnauthorizedError extends Error {
   }
 }
 
+export class ApiResponseError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message)
+  }
+}
+
 interface RequestConfig {
   // When false, a 401 throws `UnauthorizedError` instead of redirecting to
   // /login. Defaults to true (redirect), matching `api.get`.
@@ -65,7 +71,7 @@ async function request<T>(path: string, options?: RequestInit, config?: RequestC
   }
   if (!res.ok) {
     const body = await res.json().catch(() => null)
-    throw new Error(formatErrorDetail(body?.detail) || `Request failed: ${res.status}`)
+    throw new ApiResponseError(res.status, formatErrorDetail(body?.detail) || `Request failed: ${res.status}`)
   }
   if (res.status === 204) return undefined as T
   // An empty (or whitespace-only) but non-204 body would make res.json() throw
@@ -80,23 +86,24 @@ async function request<T>(path: string, options?: RequestInit, config?: RequestC
   return res.json()
 }
 
-export function get<T>(path: string) {
-  return request<T>(path)
+export function get<T>(path: string, options?: Pick<RequestInit, "signal">) {
+  return request<T>(path, options)
 }
 
 // Non-redirecting GET: on 401 it throws `UnauthorizedError` rather than
 // sending the browser to /login — for background pollers that must never
 // trigger a navigation.
-export function getSafe<T>(path: string) {
-  return request<T>(path, undefined, { redirectOn401: false })
+export function getSafe<T>(path: string, options?: Pick<RequestInit, "signal">) {
+  return request<T>(path, options, { redirectOn401: false })
 }
 
 export function put<T>(path: string, body: unknown) {
   return request<T>(path, { method: "PUT", body: JSON.stringify(body) })
 }
 
-export function post<T>(path: string, body?: unknown) {
+export function post<T>(path: string, body?: unknown, options?: Pick<RequestInit, "signal">) {
   return request<T>(path, {
+    ...options,
     method: "POST",
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })

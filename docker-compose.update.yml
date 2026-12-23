@@ -1,0 +1,6 @@
+services:
+  tailbale:
+    build: !reset null
+    image: ${TAILBALE_IMAGE:?Run update-tailbale.py --init to pin an official release image}
+    environment:
+      SELF_UPDATE_ENABLED: 'true'

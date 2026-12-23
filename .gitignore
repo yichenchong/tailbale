@@ -17,6 +17,8 @@ frontend/dist/
 # Data / secrets
 data/
 .env
+.tailbale-image.env
+.tailbale-update/
 
 # IDE
 .vscode/

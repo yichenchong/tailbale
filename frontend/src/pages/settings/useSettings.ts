@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react"
 import { useLatestRequest } from "@/lib/useLatestRequest"
+import { useAppVersion } from "@/lib/useAppVersion"
 import { setConfiguredTimezone } from "@/lib/useTimezone"
 import { errorMessage } from "@/lib/utils"
 import {
@@ -26,6 +27,7 @@ export interface UseSettingsResult {
   savingSection: string | null
   testResult: TestResultState | null
   testingService: string | null
+  reload: () => Promise<void>
   save: (section: SettingsSection, body: Record<string, unknown>) => Promise<void>
   runTest: (service: SettingsTestService) => Promise<void>
   setError: (value: string) => void
@@ -44,7 +46,7 @@ export function useSettings(): UseSettingsResult {
   const [savingSection, setSavingSection] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<TestResultState | null>(null)
   const [testingService, setTestingService] = useState<string | null>(null)
-  const [version, setVersion] = useState<string | null>(null)
+  const version = useAppVersion()
   const [error, setError] = useState("")
   const loadRequest = useLatestRequest()
   const testRequest = useLatestRequest()
@@ -54,13 +56,9 @@ export function useSettings(): UseSettingsResult {
     setLoading(true)
     setError("")
     try {
-      const [data, ver] = await Promise.all([
-        api.settings.all(),
-        api.meta.version().catch(() => null),
-      ])
+      const data = await api.settings.all()
       if (!loadRequest.isCurrent(token)) return
       setSettings(data)
-      if (ver) setVersion(ver.version)
     } catch (e) {
       if (!loadRequest.isCurrent(token)) return
       setError(errorMessage(e, "Failed to load settings"))
@@ -128,6 +126,7 @@ export function useSettings(): UseSettingsResult {
     savingSection,
     testResult,
     testingService,
+    reload: load,
     save,
     runTest,
     setError,

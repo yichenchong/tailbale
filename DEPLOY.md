@@ -220,6 +220,142 @@ bash ./deploy.sh
 
 Your data in `/data` is preserved across rebuilds.
 
+## In-app updates (Linux Compose)
+
+In-app updates are opt-in. They use the official public `ghcr.io/yichenchong/tailbale`
+image on Linux amd64 or arm64, Docker Compose v2.24.4 or newer, Python 3.10+
+and systemd on the Docker host. Use a local rootful Docker daemon without user
+namespace remapping. A stable GitHub release must contain
+`tailbale-update.json`. Source-built, development and standalone `docker run`
+installs continue to use their existing upgrade procedures.
+
+Use a trusted checkout in `/opt/tailbale`, writable only by trusted host
+administrators. Create a host `.env` there with your existing production
+settings, including the **same canonical, absolute** `HOST_DATA_DIR` (not a
+symlink) and any `HOST_PORT`, `BIND_ADDR`, `PORT` or `DOCKER_SOCKET_PATH`
+overrides. Use the same Compose project
+name as your running install (set `COMPOSE_PROJECT_NAME` in `.env` if customized).
+Before enabling in-app updates on **any existing install**, back up your
+deployment: the initial Compose cutover bypasses the update helper and its
+database backup. Run the pin and pull commands below while the old container
+is still running. Initialization keeps an existing pin or pins the latest
+published release. Check the running version at `/api/version` and compare
+it with the version printed by the `docker run` command below. **Do not proceed**
+if the pinned image is older than the running version or you cannot verify
+both versions. When migrating from `deploy.sh` or `docker run`, stop and remove
+only the old orchestrator after those checks pass. Leave its data, networks,
+and edge containers in place. If the stored Docker socket path was custom, set
+**Settings → Docker** to `unix:///var/run/docker.sock` after the switch: Compose
+binds the socket at that path inside the container regardless of the host path.
+Verify Docker discovery before enabling the timer.
+
+```bash
+cd /opt/tailbale
+docker_context=default  # Set this to the root-owned local context the updater will use.
+sudo python3 update-tailbale.py --project-dir /opt/tailbale --init
+sudo docker --context "$docker_context" compose --env-file .env --env-file .tailbale-image.env \
+  -f docker-compose.prod.yml -f docker-compose.update.yml pull tailbale
+sudo docker --context "$docker_context" run --rm --entrypoint cat \
+  "$(sudo sed -n 's/^TAILBALE_IMAGE=//p' .tailbale-image.env)" /app/VERSION
+# Continue only after verifying the pinned version is not older.
+# If migrating from deploy.sh or docker run, stop and remove the old orchestrator now.
+sudo docker --context "$docker_context" compose --env-file .env --env-file .tailbale-image.env \
+  -f docker-compose.prod.yml -f docker-compose.update.yml up -d --no-deps --remove-orphans=false tailbale
+sudo install -m 0644 deploy/tailbale-update.{service,timer} /etc/systemd/system/
+```
+
+For a checkout elsewhere, adjust `WorkingDirectory` and `ExecStart` in the
+installed service. The helper uses the `default` context unless overridden.
+If the daemon uses a different Docker context, configure
+`DOCKER_CONTEXT` in the drop-in's `[Service]` section to the same context
+used above. For a daemon managed by a unit other than `docker.service`, set
+`DOCKER_SERVICE` to its unit in `[Service]`, and add `After=` and `PartOf=`
+for that unit under `[Unit]`. This prevents the timer from starting Docker
+through its socket and stops an in-flight updater when the daemon is stopped.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now tailbale-update.timer
+```
+
+The helper is installed on the host and is not upgraded by
+the in-app flow; refresh it and the unit files from a trusted checkout when
+upgrading updater tooling.
+
+In Tailbale, open **Settings → Updates**, check for a release, review the
+release notes and confirm the update. The helper pulls the exact published
+digest, stops only the orchestrator, and takes a final SQLite backup under
+`HOST_DATA_DIR/updates` before starting the new image. Apply pending Compose
+changes separately before using the updater. The admin UI is unavailable while
+the backup runs and the new image starts. The job result
+persists across restarts. On failure, see
+`sudo journalctl -u tailbale-update.service`. Backups contain application data;
+keep the directory private and prune old backups according to your retention needs.
+
+Automatic rollback is limited to releases explicitly marked compatible with the
+previous running image's schema and within the same major version. The updater
+does not overwrite the live database with a backup. An incomplete switch or
+rollback can be retried after temporary Docker failures. If the job requires
+manual recovery, further in-app updates are blocked until it is resolved.
+Consult the release notes and the prior digest and backup path in
+`HOST_DATA_DIR/updates/job.json`. If `HOST_DATA_DIR` has changed, the
+project's `.tailbale-update/active-queue` points to the original `updates`
+directory. Restore the original `HOST_DATA_DIR` and Compose settings before
+starting the recovered orchestrator. If the update failed before a backup was
+recorded, the new image did not start: verify the existing database and restart
+the previous image without restoring a backup. For a database restore:
+
+1. Stop **both** `tailbale-update.timer` and `tailbale-update.service`, then stop
+   only the Compose `tailbale` service in the **same Docker context** as the updater.
+   Confirm the container stopped before touching the database files.
+
+   ```bash
+   cd /opt/tailbale
+   docker_context=default  # Use the context configured for the host updater.
+   sudo systemctl stop tailbale-update.timer tailbale-update.service
+   sudo docker --context "$docker_context" compose --env-file .env --env-file .tailbale-image.env \
+     -f docker-compose.prod.yml -f docker-compose.update.yml stop tailbale
+   ```
+2. Move the failed `db/tailbale.db` and any accompanying `-wal`, `-shm`, or
+   `-journal` files together to a private recovery directory. Restore the
+   recorded SQLite backup as `db/tailbale.db`, preserving ownership and permissions.
+3. Set `TAILBALE_IMAGE` in `.tailbale-image.env` to the full `prior_image`
+   reference from `job.json`. From the project directory, recreate only the
+   orchestrator, then verify its version and health. Do not use `compose start`,
+   which would restart the failed container without applying the restored pin.
+
+   ```bash
+   sudo docker --context "$docker_context" compose --env-file .env --env-file .tailbale-image.env \
+     -f docker-compose.prod.yml -f docker-compose.update.yml \
+     up -d --no-deps --remove-orphans=false tailbale
+   ```
+4. Record the recovery and restart the timer. Do not remove `updates/job.json`;
+   the updater keeps the request ID so a browser retry cannot repeat the failed
+   update. Retain the backup and failed files until satisfied.
+
+   ```bash
+   sudo env DOCKER_CONTEXT="$docker_context" \
+     python3 update-tailbale.py --project-dir /opt/tailbale --acknowledge-recovery
+   sudo systemctl start tailbale-update.timer
+   ```
+
+Keep independent backups for disaster recovery.
+
+For maintainers: the version workflow waits for CI on `main` and makes the
+GitHub release public only after the exact registry digest is anonymously
+readable. If GHCR denies the lookup on the very first run, verify in the
+package owner's account that `tailbale` does not exist, then manually run
+**Publish Tailbale image** with `bootstrap_first_package` enabled. Do not use
+that option to retry an existing package; grant the repository package access
+instead. Once the package exists, make it public and retry the staged draft
+with bootstrap off. To retry an existing updater-capable tag
+(including one skipped by the publishing queue), run **Publish Tailbale image**
+with the corresponding version. Retries also require a version-only bump on
+`main` whose parent passed push CI. Set repository
+variable `TAILBALE_ROLLBACK_SAFE_VERSION` to that exact target version *before*
+publication only if rolling back from it to every supported earlier
+same-major version is safe with the updated database. Otherwise leave it unset.
+
 ## Pushing Images to a Registry
 
 When you're ready to push images (e.g. to GitHub Container Registry):
