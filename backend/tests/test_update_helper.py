@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("tailbale_update_helper", ROOT / "update-tailbale.py")
 helper = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(helper)
+real_backup_database = helper.backup_database
 OLD = "ghcr.io/yichenchong/tailbale@sha256:" + "a" * 64
 NEW = "ghcr.io/yichenchong/tailbale@sha256:" + "b" * 64
 
@@ -49,6 +50,7 @@ def update(tmp_path, monkeypatch):
 
     def backup(source, destination):
         assert source == directory.parent / "db" / "tailbale.db"
+        assert compose.stopped
         events.append("backup")
         destination.parent.mkdir(exist_ok=True)
         destination.write_bytes(b"retained backup")
@@ -60,6 +62,8 @@ def update(tmp_path, monkeypatch):
         version = "1.1.0"
         fail_candidate = False
         interrupt = False
+        interrupt_before_stop = False
+        stopped = False
         fail_pull = False
         fail_rollback = False
         docker_unavailable = False
@@ -85,14 +89,29 @@ def update(tmp_path, monkeypatch):
             if self.fail_pull:
                 raise RuntimeError("private subprocess stderr must never reach state")
 
+        def stop_for_backup(self, image, data):
+            assert image == OLD and data == directory.parent
+            assert store["state"]["phase"] == "backing_up"
+            if self.interrupt_before_stop:
+                raise KeyboardInterrupt("simulated power loss before stop")
+            events.append("stop")
+            self.stopped = True
+
+        def require_stopped(self, image, data):
+            assert image == OLD and data == directory.parent
+            assert self.stopped
+
         def recreate(self, image):
             assert image == helper.read_pin(project)
             if self.docker_unavailable:
                 raise helper.DockerCommandError("Docker temporarily unavailable")
             events.append(("recreate", image))
-            assert Path(store["state"]["backup_path"]).is_file()
+            if image == NEW:
+                assert Path(store["state"]["backup_path"]).is_file()
+                assert self.stopped or self.image == NEW
             assert store["state"]["prior_image"] == OLD
             self.image = image
+            self.stopped = False
             if self.interrupt:
                 raise KeyboardInterrupt("simulated power loss")
 
@@ -134,7 +153,7 @@ def test_online_backup_contains_committed_wal_and_preserves_live_database(tmp_pa
 def test_success_pulls_and_backs_up_before_durable_switch(update):
     update.run()
     assert update.events == [
-        "pulling", "pull", "backing_up", "backup", "switching", ("recreate", NEW),
+        "pulling", "pull", "backing_up", "stop", "backup", "switching", ("recreate", NEW),
         ("healthy", NEW, "1.2.0"), "succeeded",
     ]
     state = update.state["state"]
@@ -142,6 +161,46 @@ def test_success_pulls_and_backs_up_before_durable_switch(update):
     assert state["rollback_allowed"] is True
     assert Path(state["backup_path"]).read_bytes() == b"retained backup"
     assert helper.read_pin(update.project) == NEW
+
+
+def test_snapshot_contains_writes_committed_before_an_interrupted_stop(update, monkeypatch):
+    database = update.directory.parent / "db" / "tailbale.db"
+    with sqlite3.connect(database) as source:
+        source.execute("CREATE TABLE history (entry TEXT)")
+
+    def backup(source, destination):
+        assert update.compose.stopped
+        real_backup_database(source, destination)
+
+    monkeypatch.setattr(helper, "backup_database", backup)
+    update.compose.interrupt_before_stop = True
+    update.release.rollback_safe = False
+    with pytest.raises(KeyboardInterrupt):
+        update.run()
+    assert not update.compose.stopped
+    with sqlite3.connect(database) as source:
+        source.execute("INSERT INTO history VALUES ('last committed write')")
+
+    update.compose.interrupt_before_stop = False
+    update.compose.fail_candidate = True
+    update.run()
+    job = update.state["state"]
+    assert helper.requires_recovery(job)
+    with sqlite3.connect(job["backup_path"]) as restored:
+        assert restored.execute("SELECT entry FROM history").fetchall() == [("last committed write",)]
+
+
+def test_backup_failure_restarts_prior_even_if_candidate_is_incompatible(update, monkeypatch):
+    def fail_backup(*_args):
+        raise OSError("no space for backup")
+
+    update.release.rollback_safe = False
+    monkeypatch.setattr(helper, "backup_database", fail_backup)
+    update.run()
+    assert update.state["state"]["phase"] == "rolled_back"
+    assert ("recreate", NEW) not in update.events
+    assert not update.compose.stopped
+    assert helper.read_pin(update.project) == OLD
 
 
 def test_failed_health_rolls_back_only_image_and_retains_backup(update):

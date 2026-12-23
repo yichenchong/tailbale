@@ -10,30 +10,11 @@ beforeEach(() => {
 
 describe("SettingsDockerTab", () => {
   it("shows test result on connection test", async () => {
-    let callCount = 0
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockImplementation(() => {
-        callCount++
-        if (callCount <= 2) {
-          if (callCount === 2) {
-            return Promise.resolve({
-              ok: true,
-              json: () => Promise.resolve({ version: "1.2.3" }),
-            })
-          }
-          return Promise.resolve({
-            ok: true,
-            json: () => Promise.resolve(mockSettings),
-          })
-        }
-        return Promise.resolve({
-          ok: true,
-          json: () =>
-            Promise.resolve({ success: true, message: "Docker is reachable" }),
-        })
-      })
-    )
+    const fetchSettings = mockFetch()
+    vi.stubGlobal("fetch", (url: string, opts?: RequestInit) =>
+      url === "/api/settings/test/docker"
+        ? Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, message: "Docker is reachable" }) })
+        : fetchSettings(url, opts))
     const { default: SettingsPage } = await import("@/pages/SettingsPage")
     render(
       <MemoryRouter>

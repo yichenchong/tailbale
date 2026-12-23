@@ -69,3 +69,5 @@ jobs:
         run: docker build -t tailbale:ci .
       - name: Build edge image
         run: docker build -t tailbale-edge:ci --label "tailbale.version=$(tr -d '\n' < VERSION)" ./edge
+      - name: Check stopped database backup and Compose replacement
+        run: python3 backend/tests/docker_update_smoke.py

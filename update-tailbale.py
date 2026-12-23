@@ -320,6 +320,26 @@ class Compose:
         self._require_live_database(container["Id"], data)
         return self.probe_version(container["Id"])
 
+    def _backup_container(self, image: str, data: Path) -> dict:
+        container = self.container()
+        if (container is None or container["Config"]["Image"] != image
+                or not self._has_data_bind(container, data)):
+            raise ValueError("The previous Tailbale container changed before backup")
+        self._require_matching_config(container, image)
+        return container
+
+    def stop_for_backup(self, image: str, data: Path) -> None:
+        container = self._backup_container(image, data)
+        if container["State"].get("Running"):
+            self._require_live_database(container["Id"], data)
+            self.run([*self.docker, "stop", container["Id"]], 60)
+        self.require_stopped(image, data)
+
+    def require_stopped(self, image: str, data: Path) -> None:
+        state = self._backup_container(image, data)["State"]
+        if state.get("Status") != "exited":
+            raise ValueError("The previous Tailbale container is not stopped")
+
     def _require_live_database(self, container_id: str, data: Path) -> None:
         local = (data / "db" / "tailbale.db").stat()
         mounted = self.run([
@@ -400,14 +420,18 @@ class Updater:
             raise ValueError("Recovery state has no valid prior image")
         version_key(self.state["from_version"])
         expected = self.directory / "backups" / (self.state["id"] + ".db")
-        if self.state.get("backup_path") != str(expected) or not expected.is_file():
+        backup = self.state.get("backup_path")
+        if backup is not None and (backup != str(expected) or not expected.is_file()):
+            raise ValueError("Recovery database backup is missing")
+        if backup is None and self.state["phase"] == "switching":
             raise ValueError("Recovery database backup is missing")
         self.require_database_identity()
         allowed = (self.state.get("rollback_safe") is True
                    and version_key(self.state["from_version"])[0] == version_key(self.state["version"])[0])
         if self.state.get("rollback_allowed") is not allowed:
             raise ValueError("Recovery rollback policy is inconsistent")
-        if read_pin(self.project) not in {candidate, self.state["prior_image"]}:
+        allowed_pins = {self.state["prior_image"]} if backup is None else {candidate, self.state["prior_image"]}
+        if read_pin(self.project) not in allowed_pins:
             raise ValueError("The pin changed outside the updater")
 
     def require_database_identity(self) -> None:
@@ -429,10 +453,9 @@ class Updater:
         )
 
     def _fail_recovery(self) -> None:
+        detail = "The database backup is retained." if self.state.get("backup_path") else "No backup was recorded."
         self.phase(
-            "failed",
-            "Update failed; manual recovery required. Inspect host updater logs. "
-            "The database backup and recovery details are retained. No database was restored.",
+            "failed", f"Update failed; manual recovery required. Inspect host updater logs. {detail}",
         )
 
     def _recover(self, candidate: str) -> None:
@@ -453,17 +476,22 @@ class Updater:
         rolling_back = phase == "rolling_back"
         try:
             self.recovery_fields(candidate)
-            if rolling_back and not self.state["rollback_allowed"]:
+            if rolling_back and self.state.get("backup_path") and not self.state["rollback_allowed"]:
                 raise ValueError("Rollback is not compatible")
         except (OSError, ValueError, KeyError):
             LOG.exception("Cannot establish a safe update recovery target")
             self._fail_recovery()
             return
 
-        image = self.state["prior_image"] if rolling_back else candidate
+        prior = self.state["prior_image"]
+        if phase == "backing_up":
+            self._finish_backup(candidate, prior)
+            return
+        image = prior if rolling_back else candidate
         version = self.state["from_version"] if rolling_back else self.state["version"]
         try:
-            self.compose.prepare_recovery_target(candidate, self.state["prior_image"], self.directory.parent)
+            allowed_candidate = candidate if self.state.get("backup_path") else prior
+            self.compose.prepare_recovery_target(allowed_candidate, prior, self.directory.parent)
         except (ValueError, KeyError):
             LOG.exception("The live deployment no longer matches update recovery")
             self._fail_recovery()
@@ -489,7 +517,8 @@ class Updater:
             LOG.exception("Candidate health or version verification failed")
         else:
             if rolling_back:
-                self.phase("rolled_back", "Update failed; the previous application image is healthy. Database backup retained.")
+                detail = " Database backup retained." if self.state.get("backup_path") else ""
+                self.phase("rolled_back", "Update failed; the previous application image is healthy." + detail)
             else:
                 self.phase("succeeded", "Update completed; application health and version verified. Database backup retained.")
             return
@@ -503,12 +532,43 @@ class Updater:
         else:
             self._fail_recovery()
 
+    def _finish_backup(self, candidate: str, prior: str) -> None:
+        data = self.directory.parent
+        backup = self.directory / "backups" / (self.state["id"] + ".db")
+        try:
+            self.compose.stop_for_backup(prior, data)
+            self.require_database_identity()
+            backup_database(data / "db" / "tailbale.db", backup)
+            self.compose.require_stopped(prior, data)
+            self.require_database_identity()
+        except DockerCommandError:
+            attempts = self.state["recovery_attempts"] + 1
+            if attempts < RECOVERY_ATTEMPTS:
+                self.phase("backing_up", "Could not stop or inspect tailBale. Retrying shortly.", recovery_attempts=attempts)
+                return
+            LOG.exception("Could not verify the previous container was stopped")
+            self.phase("rolling_back", "Restarting the previous application without switching images.", recovery_attempts=0)
+        except OSError:
+            LOG.exception("Could not save the pre-update backup")
+            self.phase("rolling_back", "Restarting the previous application without switching images.", recovery_attempts=0)
+        except (ValueError, KeyError):
+            LOG.exception("The prior container or database changed during backup")
+            self._fail_recovery()
+            return
+        else:
+            self.phase(
+                "switching", "Switching to the release image and checking application health.",
+                backup_path=str(backup), recovery_attempts=0,
+            )
+        self._recover(candidate)
+
     def process(self, configured_data: Path) -> None:
         state = read_state(self.directory)
         if not state or state.get("phase") not in ACTIVE_PHASES:
             return
         self.state = state
-        if configured_data != self.directory.parent and state["phase"] not in {"switching", "rolling_back"}:
+        quiescing = bool(state.get("prior_image"))
+        if configured_data != self.directory.parent and not quiescing:
             self.phase("failed", "The host data directory changed before switching. No container was changed.")
             return
         try:
@@ -520,13 +580,13 @@ class Updater:
             version_key(self.state["version"])
         except (KeyError, TypeError, ValueError):
             LOG.exception("Invalid host update job")
-            if state["phase"] in {"switching", "rolling_back"}:
+            if quiescing:
                 self._fail_recovery()
             else:
                 self.phase("failed", "The update request is invalid. No container was changed.")
             return
 
-        if state["phase"] not in {"switching", "rolling_back"}:
+        if not quiescing:
             try:
                 self._prepare(image)
             except StateWriteError:
@@ -554,16 +614,9 @@ class Updater:
         self.compose.pull(image)
         if self.compose.running_version(prior, data) != current_version or database_identity(data) != identity:
             raise ValueError("The running deployment or its database changed during the pull")
-        self.phase("backing_up", "Saving an online SQLite backup before switching images.")
-        backup = self.directory / "backups" / (self.state["id"] + ".db")
-        backup_database(data / "db" / "tailbale.db", backup)
-        if (read_pin(self.project) != prior
-                or self.compose.running_version(prior, data) != current_version
-                or database_identity(data) != identity):
-            raise ValueError("The running deployment or its database changed during the backup")
         self.phase(
-            "switching", "Switching to the release image and checking application health.",
-            deployment=self.compose.deployment, prior_image=prior, backup_path=str(backup),
+            "backing_up", "Stopping tailBale and saving a final SQLite backup before switching images.",
+            deployment=self.compose.deployment, prior_image=prior,
             database_identity=identity,
             rollback_safe=release.rollback_safe,
             rollback_allowed=(release.rollback_safe is True
@@ -602,7 +655,7 @@ def run_queue(project: Path, compose: Compose, *, acknowledge_recovery: bool = F
         if not guard.exists():
             return
         job = read_state(queue)
-        if not job or job["phase"] in {"queued", "pulling", "backing_up"}:
+        if not job or (job["phase"] in ACTIVE_PHASES and not job.get("prior_image")):
             (queue / "heartbeat").unlink(missing_ok=True)
             fsync_directory_strict(queue)
             raise ValueError("The recovery journal is missing; restore it before continuing")

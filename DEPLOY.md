@@ -265,7 +265,8 @@ sudo install -m 0644 deploy/tailbale-update.{service,timer} /etc/systemd/system/
 ```
 
 For a checkout elsewhere, adjust `WorkingDirectory` and `ExecStart` in the
-installed service. If the daemon uses a non-default Docker context, configure
+installed service. The helper uses the `default` context unless overridden.
+If the daemon uses a different Docker context, configure
 `DOCKER_CONTEXT` in the drop-in's `[Service]` section to the same context
 used above. For a daemon managed by a unit other than `docker.service`, set
 `DOCKER_SERVICE` to its unit in `[Service]`, and add `After=` and `PartOf=`
@@ -283,9 +284,10 @@ upgrading updater tooling.
 
 In Tailbale, open **Settings → Updates**, check for a release, review the
 release notes and confirm the update. The helper pulls the exact published
-digest and takes a SQLite backup under `HOST_DATA_DIR/updates` before replacing
-only the orchestrator. Apply pending Compose changes separately before using
-the updater. Expect the admin UI to disconnect briefly. The job result
+digest, stops only the orchestrator, and takes a final SQLite backup under
+`HOST_DATA_DIR/updates` before starting the new image. Apply pending Compose
+changes separately before using the updater. The admin UI is unavailable while
+the backup runs and the new image starts. The job result
 persists across restarts. On failure, see
 `sudo journalctl -u tailbale-update.service`. Backups contain application data;
 keep the directory private and prune old backups according to your retention needs.
@@ -299,7 +301,9 @@ Consult the release notes and the prior digest and backup path in
 `HOST_DATA_DIR/updates/job.json`. If `HOST_DATA_DIR` has changed, the
 project's `.tailbale-update/active-queue` points to the original `updates`
 directory. Restore the original `HOST_DATA_DIR` and Compose settings before
-starting the recovered orchestrator. For a database restore:
+starting the recovered orchestrator. If the update failed before a backup was
+recorded, the new image did not start: verify the existing database and restart
+the previous image without restoring a backup. For a database restore:
 
 1. Stop **both** `tailbale-update.timer` and `tailbale-update.service`, then stop
    only the Compose `tailbale` service in the **same Docker context** as the updater.

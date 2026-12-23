@@ -1,4 +1,3 @@
-import { useCallback } from "react"
 import { NavLink } from "react-router-dom"
 import {
   LayoutDashboard,
@@ -9,8 +8,7 @@ import {
   Settings,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
-import { api } from "@/lib/api"
-import { useResource } from "@/lib/useResource"
+import { useAppVersion } from "@/lib/useAppVersion"
 
 const navItems = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard },
@@ -22,9 +20,7 @@ const navItems = [
 ]
 
 export function Sidebar() {
-  const versionFetcher = useCallback(() => api.meta.version(), [])
-  const { data: versionData } = useResource(versionFetcher)
-  const version = versionData?.version ?? null
+  const version = useAppVersion()
 
   return (
     <aside className="flex h-screen w-56 flex-col border-r border-zinc-200 bg-zinc-50">

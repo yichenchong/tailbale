@@ -64,7 +64,7 @@ describe("Settings Updates tab", () => {
 
   it.each([
     { result: release, message: "Version 1.1.0 is available." },
-    { result: null, message: "You’re up to date. No newer release is available." },
+    { result: null, message: "No installable update was found." },
   ])("announces $message without moving focus", async ({ result, message }) => {
     const reply = Promise.withResolvers<{ current_version: string; release: typeof release | null }>()
     vi.mocked(api.updates.release).mockReturnValue(reply.promise)
@@ -295,7 +295,7 @@ describe("Settings Updates tab", () => {
     await check()
     expect(screen.queryByText("1.0.0")).not.toBeInTheDocument()
     expect(screen.getByText("1.1.0")).toBeInTheDocument()
-    expect(screen.getByText(/You’re up to date/)).toBeInTheDocument()
+    expect(screen.getByText(/No installable update was found/)).toBeInTheDocument()
   })
 
   it("offers sign-in instead of retrying an expired session", async () => {
@@ -350,7 +350,7 @@ describe("Settings Updates tab", () => {
     await act(async () => { pending.resolve(offer) })
     expect(screen.getByText("1.1.0")).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Update to 1.1.0" })).not.toBeInTheDocument()
-    expect(screen.queryByText(/You’re up to date/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/No installable update was found/)).not.toBeInTheDocument()
   })
 
   it("loads the persistent rollback result when returning to the tab", async () => {

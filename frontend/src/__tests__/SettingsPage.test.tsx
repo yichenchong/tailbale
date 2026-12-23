@@ -1,10 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest"
-import { render, screen, waitFor, fireEvent, act } from "@testing-library/react"
+import { render, screen, waitFor, fireEvent, act, within } from "@testing-library/react"
 import { MemoryRouter } from "react-router-dom"
 import { cachedTimezone, _resetTimezoneCache } from "@/lib/useTimezone"
 import { mockSettings, mockFetch } from "./settingsTestUtils"
 import { api } from "@/lib/api"
 import SettingsPage from "@/pages/SettingsPage"
+import { Sidebar } from "@/components/Sidebar"
 
 beforeEach(() => {
   vi.restoreAllMocks()
@@ -42,6 +43,25 @@ describe("SettingsPage", () => {
     fireEvent.click(screen.getByRole("tab", { name: "General" }))
     fireEvent.click(screen.getByRole("button", { name: "Retry settings" }))
     expect(await screen.findByDisplayValue(mockSettings.general.base_domain)).toBeInTheDocument()
+  })
+
+  it("refreshes the sidebar and General version after an in-app update", async () => {
+    vi.stubGlobal("fetch", mockFetch())
+    vi.spyOn(api.updates, "status").mockRejectedValueOnce(new Error("Orchestrator restarting")).mockResolvedValue({
+      enabled: true, helper_online: true, current_version: "1.3.0",
+      job: {
+        id: "update", version: "1.3.0", phase: "succeeded", updated_at: 2,
+        message: "Health verified", recovery_required: false,
+      },
+    })
+    render(<MemoryRouter><Sidebar /><SettingsPage /></MemoryRouter>)
+    expect(await screen.findAllByText("v1.2.3")).toHaveLength(2)
+    fireEvent.click(screen.getByRole("tab", { name: "Updates" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Retry now" }))
+    expect(await within(screen.getByRole("tabpanel")).findByText("1.3.0")).toBeInTheDocument()
+    expect(within(screen.getByRole("complementary")).getByText("v1.3.0")).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("tab", { name: "General" }))
+    expect(within(screen.getByRole("tabpanel")).getByText("v1.3.0")).toBeInTheDocument()
   })
 
   it("renders page title and tabs", async () => {

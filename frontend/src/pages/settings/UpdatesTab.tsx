@@ -4,6 +4,7 @@ import { api, type UpdatePhase } from "@/lib/api"
 import { ApiResponseError, UnauthorizedError } from "@/lib/api/core"
 import type { UpdateStatus, UpdateSubmission } from "@/lib/api/updates"
 import { useLatestRequest } from "@/lib/useLatestRequest"
+import { reportAppVersion } from "@/lib/useAppVersion"
 import { useResource } from "@/lib/useResource"
 import { errorMessage } from "@/lib/utils"
 
@@ -48,8 +49,13 @@ export function UpdatesTab() {
   const [submissionError, setSubmissionError] = useState<{ message: string; priorJobId: string | null } | null>(null)
   const queueRequest = useLatestRequest()
   const queueInFlight = useRef(false)
+  const reportedVersion = useRef<string | null>(null)
   const statusFetcher = useCallback(() => api.updates.status(), [])
   const onStatus = useCallback((next: UpdateStatus) => {
+    if (reportedVersion.current !== next.current_version) {
+      reportedVersion.current = next.current_version
+      reportAppVersion(next.current_version)
+    }
     // A changed job means this submission was accepted or lost the race.
     // The server rejects stale retries if another job has taken its place.
     const jobId = next.job?.id ?? null
@@ -171,7 +177,7 @@ export function UpdatesTab() {
           {checking ? "Checking..." : "Check for updates"}
         </button>
         <p role="status" className={!checking && currentCheck ? "mt-3 text-sm text-zinc-600" : "sr-only"}>
-          {!checking && currentCheck && (release ? `Version ${release.version} is available.` : "You’re up to date. No newer release is available.")}
+          {!checking && currentCheck && (release ? `Version ${release.version} is available.` : "No installable update was found.")}
         </p>
         {!checking && release && (
           <div className="mt-3 space-y-3 text-sm">
